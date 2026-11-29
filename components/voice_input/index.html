@@ -389,80 +389,84 @@ textarea:focus {
         }, 250);
     }
 
-    // Automatically simulates a click + focus sequence on the answer textarea
-    function autoClickTextarea() {
-        if (mode !== "candidate" || submitted || !textarea || !textarea.isConnected) {
+    // Focus the candidate answer box after the interviewer finishes speaking.
+    // Synthetic mouse clicks are intentionally avoided: browsers do not treat
+    // programmatically dispatched clicks as genuine user gestures.
+    function focusCandidateTextbox() {
+        if (
+            mode !== "candidate" ||
+            submitted ||
+            !textarea ||
+            !textarea.isConnected ||
+            textarea.disabled ||
+            textarea.readOnly
+        ) {
             return false;
         }
 
         try {
-            window.focus();
-
-            const rect = textarea.getBoundingClientRect();
-            const clientX = rect.left + Math.min(40, Math.max(8, rect.width / 2));
-            const clientY = rect.top + Math.min(24, Math.max(8, rect.height / 2));
-
-            const eventInit = {
-                bubbles: true,
-                cancelable: true,
-                composed: true,
-                view: window,
-                clientX: clientX,
-                clientY: clientY,
-                button: 0,
-                buttons: 1
-            };
-
-            if (typeof PointerEvent === "function") {
-                textarea.dispatchEvent(new PointerEvent("pointerdown", eventInit));
+            // Focus the Streamlit component iframe first, then the textarea.
+            // This helps the browser move keyboard focus into the component.
+            if (window.frameElement) {
+                window.frameElement.setAttribute("tabindex", "-1");
+                window.frameElement.focus({ preventScroll: true });
             }
-            textarea.dispatchEvent(new MouseEvent("mousedown", eventInit));
 
+            window.focus();
             textarea.focus({ preventScroll: true });
 
-            if (typeof PointerEvent === "function") {
-                textarea.dispatchEvent(new PointerEvent("pointerup", eventInit));
-            }
-            textarea.dispatchEvent(new MouseEvent("mouseup", eventInit));
-            textarea.dispatchEvent(new MouseEvent("click", eventInit));
-
-            if (typeof textarea.click === "function") {
-                textarea.click();
-            }
-
-            const len = textarea.value.length;
-            textarea.setSelectionRange(len, len);
+            const length = textarea.value.length;
+            textarea.setSelectionRange(length, length);
 
             const isFocused = document.activeElement === textarea;
+
             if (!textarea.value.trim()) {
                 renderStatus(
                     isFocused
-                        ? "Answer box clicked & active — speak now"
-                        : "Attempting to focus answer box...",
+                        ? "Answer box active — start speaking"
+                        : "Activating answer box...",
                     isFocused
                 );
             }
+
             return isFocused;
-        } catch (err) {
+        } catch (error) {
+            console.error("Candidate textbox focus error:", error);
             return false;
         }
     }
 
+    // Streamlit may still be updating the component immediately after the
+    // audio_finished event. Retry focus until the textarea is ready.
     function scheduleCandidateAutoClick() {
         cancelFocusRetries();
 
-        requestAnimationFrame(function () {
-            autoClickTextarea();
-            requestAnimationFrame(autoClickTextarea);
-        });
+        let attempts = 0;
+        const maxAttempts = 30;
+        const retryDelay = 150;
 
-        [80, 200, 450, 800].forEach(function (delay) {
-            const id = setTimeout(function () {
-                if (mode === "candidate" && !submitted) {
-                    autoClickTextarea();
-                }
-            }, delay);
-            focusRetryTimers.push(id);
+        function retryFocus() {
+            if (mode !== "candidate" || submitted) {
+                cancelFocusRetries();
+                return;
+            }
+
+            attempts += 1;
+            const focused = focusCandidateTextbox();
+
+            if (focused) {
+                cancelFocusRetries();
+                return;
+            }
+
+            if (attempts < maxAttempts) {
+                const timerId = setTimeout(retryFocus, retryDelay);
+                focusRetryTimers.push(timerId);
+            }
+        }
+
+        requestAnimationFrame(function () {
+            retryFocus();
         });
     }
 
@@ -477,11 +481,12 @@ textarea:focus {
 
         textarea.disabled = false;
         textarea.readOnly = false;
-        textarea.value = initialText;
-        lastValue = initialText;
+        const startingText = String(initialText || "");
+        textarea.value = startingText;
+        lastValue = startingText;
         submitted = false;
-        submitBtn.disabled = !initialText.trim();
-        count.textContent = initialText.length + " characters";
+        submitBtn.disabled = !startingText.trim();
+        count.textContent = startingText.length + " characters";
 
         setHeight();
         renderStatus("Activating answer box...", false);
