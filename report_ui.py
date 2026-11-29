@@ -126,26 +126,33 @@ def render_interview_report(
     safe_skills = ", ".join(html.escape(skill) for skill in skills) or "None listed"
 
     strengths_md = _extract_section(
-        overall_summary,
-        [
-            "Top 2 Strengths",
-            "Strengths",
-            "What you did well",
-            "What went well",
-        ],
-        "No strengths summary was available for this interview.",
-    )
+    overall_summary,
+    [
+        "Top 2 Strengths",
+        "Top Strengths",
+        "Strengths",
+        "Key Strengths",
+        "What you did well",
+        "What went well",
+    ],
+    "No strengths summary was available for this interview.",
+)
     weaknesses_md = _extract_section(
-        overall_summary,
-        [
-            "Top 2 Areas of Improvement",
-            "Weakness",
-            "Weaknesses",
-            "How you can improve",
-            "How to improve",
-        ],
-        "No improvement summary was available for this interview.",
-    )
+    overall_summary,
+    [
+        "Areas to Improve (Weaknesses)",
+        "Areas to Improve",
+        "Areas to improve",
+        "Top 2 Areas of Improvement",
+        "Top Areas of Improvement",
+        "Weakness",
+        "Weaknesses",
+        "How you can improve",
+        "How to improve",
+        "Improvement Areas",
+    ],
+    "No improvement summary was available for this interview.",
+)
     insights_md = _extract_section(
         overall_summary,
         ["Recommendations for Improvement", "Pro Insights", "Next Steps"],

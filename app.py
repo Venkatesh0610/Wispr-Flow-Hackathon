@@ -1380,9 +1380,17 @@ def process_answer(spoken_answer: str, force_eval: bool = False):
                 }
             )
 
-            _set_phase("feedback")
             st.session_state.active_audio = None
             st.session_state.audio_playing = False
+
+            # Automatically generate and display the report after the final
+            # main question (including any follow-up turns) is evaluated.
+            if st.session_state.main_questions_asked >= st.session_state.max_questions:
+                st.session_state.pending_answer_event_logged = False
+                generate_final_report()
+                return
+
+            _set_phase("feedback")
         st.session_state.pending_answer_event_logged = False
 
     except Exception as exc:
@@ -2053,14 +2061,6 @@ else:
                             )
                             generate_final_report()
                         st.rerun()
-                elif st.button(
-                    "View your final scorecard",
-                    type="primary",
-                    width="stretch",
-                    key=f"view_scorecard_{st.session_state.question_num}",
-                ):
-                    generate_final_report()
-                    st.rerun()
             elif is_candidate_turn:
                 component_result = voice_answer_component(
                     mode="candidate",
