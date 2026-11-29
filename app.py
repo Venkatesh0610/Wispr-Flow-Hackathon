@@ -65,6 +65,12 @@ st.set_page_config(
 init_db()
 
 VOICE_INPUT_DIR = Path(__file__).parent / "components" / "voice_input"
+VOICE_INPUT_HTML = VOICE_INPUT_DIR / "index.html"
+
+if not VOICE_INPUT_HTML.exists():
+    st.error(f"Voice component file not found: {VOICE_INPUT_HTML}")
+    st.stop()
+
 voice_answer_component = components.declare_component(
     "voice_answer_idle_submit",
     path=str(VOICE_INPUT_DIR),
