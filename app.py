@@ -14,6 +14,7 @@ from voice.tts import synthesize_speech
 from report_ui import render_interview_report
 from topic_learning import render_topic_learning_page
 from home_page import render_home_page
+from career_story_coach import render_career_story_coach_page
 
 
 # -----------------------------------------------------------------------------
@@ -587,6 +588,7 @@ def render_top_navigation():
                 Speak • Learn • Practice • Excel
             </div>
         </div>
+        
         """,
         unsafe_allow_html=True,
     )
@@ -595,10 +597,13 @@ def render_top_navigation():
     nav_cols = st.columns([1, 1, 1, 2])
 
     nav_items = [
-        ("Home", "🏠 Home"),
-        ("Topic Learning", "📘 Topic Learning"),
-        ("Mock Interview", "🎙️ Mock Interview"),
+    ("Home", "🏠 Home"),
+    ("Topic Learning", "📘 Topic Learning"),
+    ("Mock Interview", "🎙️ Mock Interview"),
+    ("Career Story Coach", "🚀 Career Story Coach"),
     ]
+
+    nav_cols = st.columns(4, gap="small")
 
     for index, (page, label) in enumerate(nav_items):
         with nav_cols[index]:
@@ -609,9 +614,6 @@ def render_top_navigation():
                 type="primary" if current == page else "secondary",
             ):
                 _navigate_to(page)
-
-    with nav_cols[3]:
-        st.caption("TEAM SUDO | A Venkatesh & Deeksha")
 
 
 def _graph_input(action, question_num=None, user_answer=""):
@@ -965,6 +967,8 @@ if st.session_state.active_feature == "Home":
 
 elif st.session_state.active_feature == "Topic Learning":
     render_topic_learning_page(voice_answer_component)
+elif st.session_state.active_feature == "Career Story Coach":
+    render_career_story_coach_page()
 
 else:
     current_question_number = min(
