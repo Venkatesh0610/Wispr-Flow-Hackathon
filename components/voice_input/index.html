@@ -440,18 +440,21 @@ textarea:focus {
     // inside this iframe. This allows the shortcut to work even when the
     // browser focus is currently outside the component iframe.
     function handleCapsLockShortcut(event) {
-        if (
-            mode !== "candidate" ||
-            submitted ||
-            event.repeat ||
-            !(event.code === "CapsLock" || event.key === "CapsLock" || event.keyCode === 20)
-        ) {
-            return;
-        }
+    console.log("Keyboard event received:", event.code, event.key);
 
-        // Do not prevent the default Caps Lock behavior; only move the cursor.
-        focusCandidateTextbox();
+    if (
+        mode !== "candidate" ||
+        submitted ||
+        event.repeat ||
+        !(event.code === "CapsLock" || event.key === "CapsLock" || event.keyCode === 20)
+    ) {
+        return;
     }
+
+    console.log("Caps Lock detected. Attempting textbox focus.");
+
+    focusCandidateTextbox();
+}
 
     document.addEventListener("keydown", handleCapsLockShortcut, true);
 
@@ -459,12 +462,14 @@ textarea:focus {
         // Streamlit's component iframe is normally same-origin with the app.
         // Registering on the parent catches Caps Lock even when focus is
         // currently on another part of the Streamlit page.
+        console.log("Parent keyboard listener registered successfully.");
         window.parent.document.addEventListener(
             "keydown",
             handleCapsLockShortcut,
             true
         );
     } catch (error) {
+        console.error("Parent keyboard listener failed:", error);
         console.warn("Parent keyboard shortcut listener unavailable:", error);
     }
 
