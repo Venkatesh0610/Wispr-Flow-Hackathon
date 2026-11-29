@@ -1,16 +1,52 @@
 import base64
 import html
+import json
 import uuid
 from pathlib import Path
 
 import streamlit as st
 import streamlit.components.v1 as components
+from langchain_core.messages import HumanMessage
+from pydantic import ValidationError
 
 from config.settings import settings
 from database.db import init_db
-from database.repository import InterviewRepository  # noqa: F401
+from database.repository import InterviewRepository
 from agent.graph import interview_graph
-from voice.tts import synthesize_speech
+from interview_history import (
+    INTERVIEW_EVENT_TYPES,
+    format_ist_timestamp,
+    group_interview_events,
+    group_interview_turns,
+)
+from interview_profile import (
+    DIFFICULTIES,
+    InterviewProfile,
+    build_known_role_skill_question,
+    build_interview_intro,
+    build_readiness_fallback,
+    build_role_skill_question_fallback,
+    build_role_skill_question_prompt,
+    build_voice_setup_question,
+    classify_readiness_intent,
+    format_experience,
+    parse_difficulty_with_classifier,
+    is_negative_confirmation,
+    is_profile_confirmation,
+    is_repeat_question_request,
+    normalize_experience_input,
+    parse_experience_years,
+    parse_language,
+    parse_profile_correction,
+    parse_spoken_number,
+)
+from llm.model import get_llm
+from voice.tts import (
+    VOICE_OPTIONS_BY_LANGUAGE,
+    default_voice_for_language,
+    normalize_speech_text,
+    synthesize_speech,
+)
 from report_ui import render_interview_report
 from topic_learning import render_topic_learning_page
 from home_page import render_home_page
@@ -21,7 +57,7 @@ from career_story_coach import render_career_story_coach_page
 # PAGE + DATABASE
 # -----------------------------------------------------------------------------
 st.set_page_config(
-    page_title="VoiceLearn AI • TEAM SUDO",
+    page_title="VoiceLearn AI",
     page_icon="🎙️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -41,17 +77,13 @@ def apply_interview_layout():
 
     is_live_interview = (
         active_feature == "Mock Interview"
-        and phase in {"interviewer", "candidate", "processing"}
+        and phase in {"interviewer", "candidate", "processing", "feedback"}
     )
 
     if is_live_interview:
         st.markdown(
             """
             <style>
-                [data-testid="stSidebar"] {
-                    display: none !important;
-                }
-
                 [data-testid="stHeader"] {
                     height: 0 !important;
                     min-height: 0 !important;
@@ -59,7 +91,6 @@ def apply_interview_layout():
 
                 [data-testid="stMainBlockContainer"] {
                     max-width: 100% !important;
-                    width: 100% !important;
                     min-height: 100vh !important;
                     padding-top: 0.5rem !important;
                     padding-bottom: 0 !important;
@@ -155,6 +186,24 @@ st.markdown(
 
     [data-testid="stSidebar"] .stCaption {
         color: #94A3B8 !important;
+    }
+
+    [data-testid="stSidebar"] div.stButton > button[kind="secondary"] {
+        background: #1E293B !important;
+        color: #E2E8F0 !important;
+        border: 1px solid #475569 !important;
+    }
+
+    [data-testid="stSidebar"] div.stButton > button[kind="secondary"]:disabled {
+        background: #243247 !important;
+        color: #CBD5E1 !important;
+        border-color: #475569 !important;
+        opacity: 1 !important;
+    }
+
+    [data-testid="stSidebar"] div.stButton > button[kind="secondary"]:hover:not(:disabled) {
+        background: #334155 !important;
+        color: #FFFFFF !important;
     }
 
     .studio-topbar {
@@ -325,12 +374,24 @@ st.markdown(
         box-shadow: 0 0 0 2px rgba(13,148,136,0.12) !important;
     }
 
+    [data-testid="stWidgetLabel"] p,
+    [data-testid="stWidgetLabel"] label {
+        color: #0F172A !important;
+    }
+
     div.stButton > button,
     div.stFormSubmitButton > button {
         border-radius: 10px;
         font-weight: 700;
         border: none;
         transition: all 0.2s ease;
+    }
+
+    div.stButton > button[kind="secondary"],
+    div.stFormSubmitButton > button[kind="secondary"] {
+        background: #FFFFFF;
+        color: #0F172A;
+        border: 1px solid #CBD5E1;
     }
 
     div.stButton > button[kind="primary"],
@@ -349,7 +410,7 @@ st.markdown(
     }
 
     [data-testid="stCaptionContainer"] {
-        color: #64748B;
+        color: #475569 !important;
     }
 
     @media (max-height: 850px) {
@@ -375,18 +436,21 @@ st.markdown(
 
 # -----------------------------------------------------------------------------
 # SESSION STATE
-# active_feature: Home | Mock Interview | Topic Learning
-# interview_phase: setup | interviewer | candidate | processing | completed
+# active_feature: Home | Mock Interview | Interview History | Topic Learning
+# interview_phase: setup | interviewer | candidate | processing | feedback | completed
 # -----------------------------------------------------------------------------
 defaults = {
     "active_feature": "Home",
     "session_id": f"int_{uuid.uuid4().hex[:10]}",
-    "role": "Software Engineer",
-    "level": "Mid-Level",
+    "role": "",
+    "level": "Beginner",
+    "years_experience": 0,
+    "manual_experience_unit": "Years",
+    "skills": [],
     "language": "English",
     "question_num": 1,
     "main_questions_asked": 0,
-    "max_questions": 3,
+    "max_questions": 5,
     "followup_count": 0,
     "max_followups": 1,
     "is_followup_turn": False,
@@ -398,16 +462,28 @@ defaults = {
     "overall_summary": "",
     "interview_ended": False,
     "interview_phase": "setup",
+    "interview_audio_purpose": "",
     "processing_stage": "",
     "chat_log": [],
     "transcript": [],
     "force_eval_next": False,
     "pending_answer": "",
+    "pending_answer_event_logged": False,
     "turn_nonce": 0,
-    "last_auto_submit_token": "",
     "last_error": "",
     "show_extra_panels": False,
     "tl_nonce": 0,
+    "setup_mode": "choose",
+    "voice_setup_active": False,
+    "voice_setup_step": "",
+    "voice_setup_phase": "",
+    "voice_setup_prompt": "",
+    "voice_setup_token": "",
+    "voice_setup_clarification_count": 0,
+    "tl_scroll_to_top": False,
+    "selected_history_id": "",
+    "tts_voice": None,
+    "tts_voice_language": "",
 }
 
 for key, value in defaults.items():
@@ -431,124 +507,441 @@ def _wave_html(active_class=""):
     return f'<div class="{class_name}">{bars}</div>'
 
 
-def _focus_and_idle_submit_answer(nonce: int, idle_seconds: int = 5):
-    """
-    Focus the native Streamlit candidate textarea.
-    Show a visible 5-second countdown after typing/dictation stops.
-    Automatically submit when the countdown finishes.
-    """
-    components.html(
-        f"""
-        <div id="answer-timer"
-             style="
-                font-family:Arial,sans-serif;
-                font-size:13px;
-                color:#475569;
-                padding:8px 4px;
-                font-weight:600;
-             ">
-            🎙️ Waiting for your answer...
-        </div>
+def _record_event(event_type: str, speaker: str, content: str) -> None:
+    repository = InterviewRepository()
+    try:
+        repository.add_event(
+            session_id=st.session_state.session_id,
+            event_type=event_type,
+            speaker=speaker,
+            content=content,
+        )
+    finally:
+        repository.close()
 
-        <script>
-        (function() {{
-            const doc = window.parent.document;
-            const nonce = "{nonce}";
-            const idleMs = {int(idle_seconds)} * 1000;
 
-            function setupAnswerBox() {{
-                const textareas = Array.from(
-                    doc.querySelectorAll("textarea")
-                );
-
-                const target = textareas.find((el) =>
-                    (el.getAttribute("placeholder") || "")
-                    .includes("Wispr Flow")
-                );
-
-                if (!target) return;
-
-                // Automatically focus the candidate textbox.
-                if (target.dataset.focusNonce !== nonce) {{
-                    target.dataset.focusNonce = nonce;
-                    try {{
-                        target.focus({{ preventScroll: true }});
-                    }} catch (e) {{
-                        target.focus();
-                    }}
-                }}
-
-                // Prevent duplicate event listeners.
-                if (target.dataset.idleSubmitNonce === nonce) return;
-                target.dataset.idleSubmitNonce = nonce;
-
-                const timerDisplay =
-                    document.getElementById("answer-timer");
-
-                let idleTimer = null;
-                let countdownInterval = null;
-                let submitted = false;
-
-                function clearCountdown() {{
-                    if (idleTimer) clearTimeout(idleTimer);
-                    if (countdownInterval) clearInterval(countdownInterval);
-                    idleTimer = null;
-                    countdownInterval = null;
-                }}
-
-                target.addEventListener("input", function() {{
-                    clearCountdown();
-                    submitted = false;
-
-                    let remaining = idleMs;
-                    const updateDisplay = () => {{
-                        const seconds = Math.ceil(remaining / 1000);
-
-                        timerDisplay.innerHTML =
-                            "⏱️ Auto-submit in <b>" +
-                            seconds +
-                            " seconds</b>...";
-
-                        remaining -= 100;
-                    }};
-
-                    updateDisplay();
-
-                    countdownInterval = setInterval(() => {{
-                        updateDisplay();
-                    }}, 100);
-
-                    idleTimer = setTimeout(function() {{
-                        clearCountdown();
-
-                        if (submitted || !target.value.trim()) return;
-
-                        const submitButton = Array.from(
-                            doc.querySelectorAll("button")
-                        ).find((button) =>
-                            button.textContent.trim().toLowerCase()
-                            === "submit answer"
-                        );
-
-                        if (submitButton && !submitButton.disabled) {{
-                            submitted = true;
-                            timerDisplay.innerHTML =
-                                "✅ Answer submitted. Processing...";
-
-                            submitButton.click();
-                        }}
-                    }}, idleMs);
-                }});
-            }}
-
-            setupAnswerBox();
-            setTimeout(setupAnswerBox, 200);
-            setTimeout(setupAnswerBox, 500);
-        }})();
-        </script>
-        """,
-        height=45,
+def _profile_from_state() -> InterviewProfile:
+    return InterviewProfile(
+        role=st.session_state.role,
+        years_experience=st.session_state.years_experience,
+        difficulty=st.session_state.level,
+        max_questions=st.session_state.max_questions,
+        skills=st.session_state.skills,
+        language=st.session_state.language,
     )
+
+
+def _profile_summary(profile: InterviewProfile) -> str:
+    return (
+        f"Role: {profile.role}. Experience: {format_experience(profile.years_experience)}. "
+        f"Difficulty: {profile.difficulty}. Questions: {profile.max_questions}. "
+        f"Skills: {', '.join(profile.skills)}. Language: {profile.language}."
+    )
+
+
+def _save_profile(
+    profile: InterviewProfile,
+    status: str,
+    overall_summary: str | None = None,
+) -> None:
+    st.session_state.role = profile.role
+    st.session_state.years_experience = profile.years_experience
+    st.session_state.level = profile.difficulty
+    st.session_state.max_questions = profile.max_questions
+    st.session_state.skills = profile.skills
+    st.session_state.language = profile.language
+    available_voices = VOICE_OPTIONS_BY_LANGUAGE.get(
+        profile.language,
+        VOICE_OPTIONS_BY_LANGUAGE["English"],
+    )
+    if (
+        st.session_state.tts_voice_language != profile.language
+        or st.session_state.tts_voice not in available_voices.values()
+    ):
+        st.session_state.tts_voice_language = ""
+
+    repository = InterviewRepository()
+    try:
+        repository.create_or_update_session(
+            session_id=st.session_state.session_id,
+            role=profile.role,
+            level=profile.difficulty,
+            language=profile.language,
+            years_experience=profile.years_experience,
+            skills=profile.skills,
+            max_questions=profile.max_questions,
+            status=status,
+            overall_summary=overall_summary,
+        )
+    finally:
+        repository.close()
+
+
+def _persist_partial_voice_profile() -> None:
+    repository = InterviewRepository()
+    try:
+        repository.create_or_update_session(
+            session_id=st.session_state.session_id,
+            role=st.session_state.role or "Voice setup in progress",
+            level=st.session_state.level,
+            language=st.session_state.language,
+            years_experience=st.session_state.years_experience,
+            skills=st.session_state.skills,
+            max_questions=st.session_state.max_questions,
+            status="setup",
+        )
+    finally:
+        repository.close()
+
+
+def _format_timestamp(value) -> str:
+    return format_ist_timestamp(value)
+
+
+VOICE_SETUP_STEPS = (
+    "role",
+    "years_experience",
+    "difficulty",
+    "max_questions",
+    "skills",
+    "language",
+)
+
+def _role_skill_prompt(role: str) -> str:
+    known_question = build_known_role_skill_question(role)
+    if known_question:
+        return known_question
+
+    fallback = build_role_skill_question_fallback(role)
+    prompt = build_role_skill_question_prompt(role)
+    try:
+        response = get_llm(temperature=0).invoke([HumanMessage(content=prompt)])
+        suggestion = " ".join(str(response.content).split())
+        if suggestion == "UNCERTAIN":
+            _record_event(
+                "onboarding_prompt_fallback",
+                "system",
+                "The role did not have confidently identifiable skill examples; an open-ended prompt was used.",
+            )
+            return fallback
+        if suggestion.startswith("CONFIDENT: "):
+            question = suggestion.removeprefix("CONFIDENT: ").strip()
+            if 20 <= len(question) <= 260 and "?" in question:
+                return question
+        _record_event(
+            "onboarding_prompt_fallback",
+            "system",
+            "The skill prompt did not meet the relevance contract; an open-ended prompt was used.",
+        )
+        st.session_state.last_error = (
+            "I couldn't confidently suggest topics for this role just now. "
+            "You can name any areas you'd like to practice."
+        )
+    except Exception:
+        _record_event(
+            "onboarding_prompt_fallback",
+            "system",
+            "Role-specific skill examples could not be generated; a general role-aware prompt was used.",
+        )
+        st.session_state.last_error = (
+            "I couldn't generate role-specific examples just now. "
+            "You can name any areas you'd like to practice."
+        )
+    return fallback
+
+
+def _classify_voice_answer(prompt: str, purpose: str) -> str:
+    try:
+        response = get_llm(temperature=0).invoke([HumanMessage(content=prompt)])
+    except Exception as exc:
+        raise ValueError(
+            f"The {purpose} interpreter is unavailable right now. "
+            "Please try describing your preference another way."
+        ) from exc
+    return " ".join(str(response.content).split())
+
+
+def _voice_setup_prompt_for(field: str) -> str:
+    role = st.session_state.role.strip() or "target"
+    if field == "skills":
+        return _role_skill_prompt(role)
+    return build_voice_setup_question(field, role)
+
+
+def _queue_voice_prompt(text: str, event_type: str = "voice_setup_prompt") -> None:
+    st.session_state.voice_setup_prompt = text
+    st.session_state.voice_setup_phase = "speaking"
+    st.session_state.turn_nonce += 1
+    _record_event(event_type, "interviewer", text)
+
+    try:
+        audio_bytes, mime_type = synthesize_speech(
+            text,
+            st.session_state.language or "English",
+            voice=_voice_for_language(st.session_state.language or "English"),
+        )
+    except Exception as exc:
+        st.session_state.active_audio = None
+        st.session_state.audio_playing = False
+        st.session_state.voice_setup_phase = "speaking"
+        st.session_state.last_error = f"Voice playback unavailable; trying browser speech: {exc}"
+        _record_event("system_error", "system", st.session_state.last_error)
+        return
+
+    st.session_state.active_audio = audio_bytes
+    st.session_state.active_audio_mime = mime_type or "audio/mpeg"
+    st.session_state.audio_playing = True
+    if not audio_bytes:
+        st.session_state.active_audio = None
+        st.session_state.audio_playing = False
+        st.session_state.voice_setup_phase = "speaking"
+        st.session_state.last_error = "The speech service returned no audio; trying browser speech."
+
+
+def _start_voice_setup() -> None:
+    if st.session_state.language != "English":
+        st.session_state.tts_voice_language = ""
+    st.session_state.active_feature = "Mock Interview"
+    st.session_state.setup_mode = "voice"
+    st.session_state.voice_setup_active = True
+    st.session_state.voice_setup_step = VOICE_SETUP_STEPS[0]
+    st.session_state.voice_setup_token = ""
+    st.session_state.voice_setup_clarification_count = 0
+    st.session_state.session_id = f"int_{uuid.uuid4().hex}"
+    st.session_state.role = ""
+    st.session_state.years_experience = 0
+    st.session_state.level = "Beginner"
+    st.session_state.max_questions = 5
+    st.session_state.skills = []
+    st.session_state.language = "English"
+    st.session_state.transcript = []
+    st.session_state.chat_log = []
+
+    repository = InterviewRepository()
+    try:
+        repository.create_or_update_session(
+            session_id=st.session_state.session_id,
+            role="Voice setup in progress",
+            level="Beginner",
+            language="English",
+            years_experience=0,
+            skills=[],
+            max_questions=5,
+            status="setup",
+        )
+    finally:
+        repository.close()
+
+    _queue_voice_prompt(_voice_setup_prompt_for("role"))
+    st.rerun()
+
+
+def _parse_setup_value(field: str, answer: str):
+    value = answer.strip()
+    if field == "role":
+        if not 2 <= len(value) <= 120:
+            raise ValueError("Please say a role between 2 and 120 characters.")
+        return " ".join(value.split())
+    if field == "years_experience":
+        return parse_experience_years(value)
+    if field == "difficulty":
+        return parse_difficulty_with_classifier(
+            value,
+            lambda prompt: _classify_voice_answer(prompt, "difficulty"),
+        )
+    if field == "max_questions":
+        return parse_spoken_number(value, 1, 10)
+    if field == "skills":
+        if value.lower() in {
+            "skip",
+            "none",
+            "no",
+            "no skills",
+            "no preference",
+            "no particular skills",
+            "any",
+        }:
+            return []
+        profile = InterviewProfile(
+            role="Example role",
+            years_experience=0,
+            difficulty="Beginner",
+            max_questions=5,
+            skills=value,
+        )
+        return profile.skills
+    if field == "language":
+        return parse_language(value)
+    raise ValueError("That setup field is not supported.")
+
+
+def _apply_voice_correction(answer: str) -> bool:
+    correction = parse_profile_correction(answer)
+    if not correction:
+        return False
+
+    field, new_value = correction
+    profile = _profile_from_state().model_dump()
+    if field == "role":
+        profile["role"] = _parse_setup_value("role", new_value)
+    elif field == "years_experience":
+        profile["years_experience"] = _parse_setup_value(
+            "years_experience", new_value
+        )
+    elif field == "difficulty":
+        profile["difficulty"] = _parse_setup_value("difficulty", new_value)
+    elif field == "max_questions":
+        profile["max_questions"] = _parse_setup_value("max_questions", new_value)
+    elif field == "skills":
+        profile["skills"] = _parse_setup_value("skills", new_value)
+    elif field == "language":
+        profile["language"] = _parse_setup_value("language", new_value)
+
+    validated = InterviewProfile.model_validate(profile)
+    _save_profile(validated, status="setup")
+    return True
+
+
+def _handle_voice_setup_answer(answer: str, token: str) -> None:
+    if not answer or not token or token == st.session_state.voice_setup_token:
+        return
+    st.session_state.voice_setup_token = token
+    _record_event("voice_setup_response", "candidate", answer)
+
+    step = st.session_state.voice_setup_step
+    if step in VOICE_SETUP_STEPS:
+        try:
+            field_value = _parse_setup_value(step, answer)
+            st.session_state[step if step != "difficulty" else "level"] = field_value
+            if step == "skills":
+                st.session_state.skills = field_value
+            _persist_partial_voice_profile()
+            next_index = VOICE_SETUP_STEPS.index(step) + 1
+            if next_index < len(VOICE_SETUP_STEPS):
+                next_step = VOICE_SETUP_STEPS[next_index]
+                st.session_state.voice_setup_step = next_step
+                _queue_voice_prompt(_voice_setup_prompt_for(next_step))
+                return
+
+            profile = _profile_from_state()
+            _save_profile(profile, status="setup")
+            st.session_state.voice_setup_step = "profile_confirmation"
+            _queue_voice_prompt(
+                f"Here's the interview profile I have: {_profile_summary(profile)} "
+                "Is everything right, or would you like to change anything?",
+                event_type="profile_confirmation_prompt",
+            )
+            return
+        except (ValidationError, ValueError) as exc:
+            message = str(exc).splitlines()[0]
+            _queue_voice_prompt(
+                f"I didn't quite catch that. {message} "
+                f"{st.session_state.voice_setup_prompt}",
+                event_type="voice_setup_reprompt",
+            )
+            return
+
+    if step in {"profile_confirmation", "profile_correction"}:
+        try:
+            if _apply_voice_correction(answer):
+                profile = _profile_from_state()
+                st.session_state.voice_setup_step = "profile_confirmation"
+                _queue_voice_prompt(
+                    f"Thanks, I've updated that. {_profile_summary(profile)} "
+                    "Does everything look right now?",
+                    event_type="profile_confirmation_prompt",
+                )
+                return
+        except (ValidationError, ValueError) as exc:
+            message = str(exc).splitlines()[0]
+            _queue_voice_prompt(
+                f"I couldn't make that update yet. {message} "
+                "Could you tell me what you'd like to change in your own words?",
+                event_type="voice_setup_reprompt",
+            )
+            st.session_state.voice_setup_step = "profile_correction"
+            return
+
+        if is_profile_confirmation(answer):
+            st.session_state.voice_setup_step = "ready_confirmation"
+            _queue_voice_prompt(
+                "Are you ready to begin your mock interview?",
+                event_type="readiness_prompt",
+            )
+            return
+        if is_negative_confirmation(answer) or step == "profile_correction":
+            st.session_state.voice_setup_step = "profile_correction"
+            _queue_voice_prompt(
+                "Of course. What would you like to adjust? You can describe "
+                "the change naturally, for example, “I have six months of experience.”",
+                event_type="voice_setup_reprompt",
+            )
+            return
+
+        st.session_state.voice_setup_step = "profile_correction"
+        _queue_voice_prompt(
+            "I didn't quite catch that. Does the profile look right, or is "
+            "there anything you'd like to change?",
+            event_type="voice_setup_reprompt",
+        )
+        return
+
+    if step == "ready_confirmation":
+        try:
+            if _apply_voice_correction(answer):
+                profile = _profile_from_state()
+                st.session_state.voice_setup_step = "profile_confirmation"
+                _queue_voice_prompt(
+                    f"Thanks, I've updated that. {_profile_summary(profile)} "
+                    "Does everything look right now?",
+                    event_type="profile_confirmation_prompt",
+                )
+                return
+        except (ValidationError, ValueError) as exc:
+            message = str(exc).splitlines()[0]
+            _queue_voice_prompt(
+                f"I couldn't make that update yet. {message} "
+                "Could you describe the change another way?",
+                event_type="voice_setup_reprompt",
+            )
+            st.session_state.voice_setup_step = "profile_correction"
+            return
+
+        try:
+            readiness = classify_readiness_intent(
+                answer,
+                lambda prompt: _classify_voice_answer(prompt, "readiness"),
+            )
+        except ValueError as exc:
+            _record_event("readiness_interpreter_fallback", "system", str(exc))
+            readiness = "unclear"
+
+        if readiness == "ready":
+            profile = _profile_from_state()
+            session_id = st.session_state.session_id
+            begin_session(
+                profile,
+                session_id=session_id,
+                preserve_setup_events=True,
+            )
+            return
+        if readiness == "not_ready":
+            st.session_state.voice_setup_step = "profile_correction"
+            _queue_voice_prompt(
+                "No problem. What would you like to change?",
+                event_type="voice_setup_reprompt",
+            )
+            return
+        clarification, should_pause = build_readiness_fallback(
+            st.session_state.voice_setup_clarification_count
+        )
+        if should_pause:
+            st.session_state.voice_setup_step = "setup_paused"
+            event_type = "voice_setup_paused"
+        else:
+            st.session_state.voice_setup_clarification_count += 1
+            event_type = "readiness_clarification"
+        _queue_voice_prompt(clarification, event_type=event_type)
 
 
 def _set_phase(phase, processing_stage=""):
@@ -556,77 +949,182 @@ def _set_phase(phase, processing_stage=""):
     st.session_state.processing_stage = processing_stage
 
 
+def _browser_voice_language() -> str:
+    return {
+        "English": "en-US",
+        "Hindi": "hi-IN",
+        "Hinglish": "hi-IN",
+    }.get(st.session_state.language, "en-US")
+
+
+def _voice_for_language(language: str) -> str:
+    options = VOICE_OPTIONS_BY_LANGUAGE.get(
+        language,
+        VOICE_OPTIONS_BY_LANGUAGE["English"],
+    )
+    selected_voice = st.session_state.tts_voice
+    if (
+        st.session_state.tts_voice_language == language
+        and selected_voice in options.values()
+    ):
+        return selected_voice
+    return default_voice_for_language(language)
+
+
+def _play_interviewer_text(text: str, purpose: str) -> None:
+    st.session_state.current_question = text
+    st.session_state.interview_audio_purpose = purpose
+    st.session_state.active_audio = None
+    st.session_state.audio_playing = True
+    st.session_state.turn_nonce += 1
+    _set_phase("interviewer")
+
+    try:
+        audio_bytes, mime_type = synthesize_speech(
+            text,
+            st.session_state.language,
+            voice=_voice_for_language(st.session_state.language),
+        )
+        if not audio_bytes:
+            raise ValueError("The TTS engine returned empty audio.")
+        st.session_state.active_audio = audio_bytes
+        st.session_state.active_audio_mime = mime_type or "audio/wav"
+    except Exception as exc:
+        st.session_state.last_error = (
+            f"Text-to-speech unavailable; trying browser speech: {exc}"
+        )
+        _record_event("system_error", "system", st.session_state.last_error)
+
+
+def _start_interview_intro(profile: InterviewProfile) -> None:
+    intro = build_interview_intro(profile)
+    _record_event("interview_intro", "interviewer", intro)
+    st.session_state.chat_log.append(
+        {"role": "interviewer", "text": intro, "meta": "Interview introduction"}
+    )
+    _play_interviewer_text(intro, "introduction")
+
+
+def _handle_interview_start_failure(exc: Exception) -> None:
+    st.session_state.last_error = f"Could not start the interview: {exc}"
+    _record_event("system_error", "system", st.session_state.last_error)
+    _save_profile(_profile_from_state(), status="failed")
+    _set_phase("setup")
+    st.session_state.setup_mode = "manual"
+
+
+def repeat_current_question(requested_via: str = "button") -> None:
+    question = st.session_state.current_question.strip()
+    if not question:
+        return
+    if requested_via == "button":
+        _record_event(
+            "repeat_request",
+            "candidate",
+            "Requested a repeat using the Repeat question button.",
+        )
+        st.session_state.chat_log.append(
+            {"role": "candidate", "text": "Repeat question requested.", "meta": "Repeat"}
+        )
+    _record_event("question_repeated", "interviewer", question)
+    st.session_state.chat_log.append(
+        {"role": "interviewer", "text": question, "meta": "Repeated question"}
+    )
+    _play_interviewer_text(question, "repeat")
+
+
 def _navigate_to(page_name: str):
     st.session_state.active_feature = page_name
     if page_name == "Topic Learning":
         st.session_state.tl_nonce = st.session_state.get("tl_nonce", 0) + 1
+        st.session_state.tl_scroll_to_top = True
     st.rerun()
 
 
-def render_top_navigation():
-    st.markdown(
-        """
-        <div style="
-            background:linear-gradient(120deg,#0B1220,#172554,#312E81);
-            padding:15px 22px;
-            border-radius:15px;
-            margin-bottom:14px;
-            display:flex;
-            align-items:center;
-            justify-content:space-between;
-            flex-wrap:wrap;
-            gap:8px;
-            color:white;
-        ">
-            <div style="font-size:21px;font-weight:800;">
-                🎙️ VoiceLearn AI
-                <span style="font-size:12px;color:#BFDBFE;margin-left:6px;">
-                    TEAM SUDO
-                </span>
-            </div>
-            <div style="font-size:12px;color:#CBD5E1;">
-                Speak • Learn • Practice • Excel
-            </div>
-        </div>
-        
-        """,
-        unsafe_allow_html=True,
-    )
-
+def render_sidebar_navigation():
     current = st.session_state.active_feature
-    nav_cols = st.columns([1, 1, 1, 2])
-
+    active_interview = (
+        current == "Mock Interview"
+        and st.session_state.interview_phase
+        in {"interviewer", "candidate", "processing", "feedback"}
+    ) or st.session_state.voice_setup_active
     nav_items = [
-    ("Home", "🏠 Home"),
-    ("Topic Learning", "📘 Topic Learning"),
-    ("Mock Interview", "🎙️ Mock Interview"),
-    ("Career Story Coach", "🚀 Career Story Coach"),
+        ("Home", "⌂  Home"),
+        ("Topic Learning", "▤  Topic Learning"),
+        ("Mock Interview", "◉  Mock Interview"),
+        ("Career Story Coach", "🚀  Career Story Coach"),
+        ("Interview History", "▣  History"),
     ]
 
-    nav_cols = st.columns(4, gap="small")
-
-    for index, (page, label) in enumerate(nav_items):
-        with nav_cols[index]:
+    with st.sidebar:
+        st.markdown(
+            """
+            <div style="padding:0.6rem 0.3rem 1rem;">
+                <div style="font-size:1.35rem;font-weight:800;color:#FFFFFF;">
+                    🎙️ VoiceLearn AI
+                </div>
+                <div style="font-size:0.8rem;color:#CBD5E1;margin-top:0.25rem;">
+                    Your voice-first learning workspace
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.caption("WORKSPACE")
+        for page, label in nav_items:
             if st.button(
                 label,
-                key=f"top_nav_{page}",
-                use_container_width=True,
+                key=f"sidebar_nav_{page}",
+                width="stretch",
                 type="primary" if current == page else "secondary",
+                disabled=active_interview and page != current,
             ):
                 _navigate_to(page)
 
+        if active_interview:
+            st.caption("Finish the current voice session before switching pages.")
+
+        st.divider()
+        language = (
+            st.session_state.get("tl_language", st.session_state.language)
+            if current == "Topic Learning"
+            else st.session_state.language
+        ) or "English"
+        voice_options = VOICE_OPTIONS_BY_LANGUAGE.get(
+            language,
+            VOICE_OPTIONS_BY_LANGUAGE["English"],
+        )
+        voice_ids = list(voice_options.values())
+        if (
+            st.session_state.tts_voice_language != language
+            or st.session_state.tts_voice not in voice_ids
+        ):
+            st.session_state.tts_voice = default_voice_for_language(language)
+            st.session_state.tts_voice_language = language
+        voice_labels = {voice_id: label for label, voice_id in voice_options.items()}
+        st.selectbox(
+            "Interviewer voice",
+            options=voice_ids,
+            format_func=lambda voice_id: voice_labels[voice_id],
+            key="tts_voice",
+            disabled=active_interview,
+        )
+        st.caption("Uses your selected Edge voice; local/browser fallbacks use their available voice.")
 
 def _graph_input(action, question_num=None, user_answer=""):
     return {
         "session_id": st.session_state.session_id,
         "role": st.session_state.role,
         "level": st.session_state.level,
+        "years_experience": st.session_state.years_experience,
+        "skills": st.session_state.skills,
         "language": st.session_state.language,
         "question_num": question_num or st.session_state.question_num,
         "max_questions": st.session_state.max_questions,
         "followup_count": st.session_state.followup_count,
         "max_followups": st.session_state.max_followups,
         "current_question": st.session_state.current_question,
+        "question_category": st.session_state.get("question_category", ""),
         "user_answer": user_answer,
         "action": action,
         "transcript": st.session_state.transcript,
@@ -640,10 +1138,12 @@ def _graph_input(action, question_num=None, user_answer=""):
 # INTERVIEW ACTIONS
 # -----------------------------------------------------------------------------
 def ask_new_question(q_num: int):
+    st.session_state.question_num = q_num
     st.session_state.followup_count = 0
     st.session_state.is_followup_turn = False
     st.session_state.feedback = ""
     st.session_state.turn_nonce += 1
+    st.session_state.interview_audio_purpose = "question"
     st.session_state.current_question = ""
     st.session_state.active_audio = None
     _set_phase("processing", "Preparing your next interview question...")
@@ -656,6 +1156,12 @@ def ask_new_question(q_num: int):
     st.session_state.question_num = q_num
     st.session_state.main_questions_asked = q_num
     st.session_state.current_question = question_text
+    st.session_state.question_category = result.get("question_category", "")
+    _record_event(
+        "interview_question",
+        "interviewer",
+        question_text,
+    )
     st.session_state.chat_log.append(
         {
             "role": "interviewer",
@@ -664,27 +1170,23 @@ def ask_new_question(q_num: int):
         }
     )
 
-    try:
-        audio_bytes, mime_type = synthesize_speech(
-            question_text, st.session_state.language
-        )
-        if not audio_bytes:
-            raise ValueError("The TTS engine returned empty audio.")
-        st.session_state.active_audio = audio_bytes
-        st.session_state.active_audio_mime = mime_type or "audio/wav"
-        st.session_state.audio_playing = True
-        _set_phase("interviewer")
-    except Exception as exc:
-        st.session_state.active_audio = None
-        st.session_state.audio_playing = False
-        st.session_state.last_error = f"Text-to-speech was unavailable: {exc}"
-        _set_phase("candidate")
+    _play_interviewer_text(question_text, "question")
 
 
-def begin_session(role: str):
+def begin_session(
+    profile: InterviewProfile,
+    session_id: str | None = None,
+    preserve_setup_events: bool = False,
+):
     st.session_state.active_feature = "Mock Interview"
-    st.session_state.role = role
-    st.session_state.session_id = f"int_{uuid.uuid4().hex[:10]}"
+    st.session_state.session_id = session_id or f"int_{uuid.uuid4().hex}"
+    _save_profile(profile, status="active")
+    if not preserve_setup_events:
+        _record_event(
+            "profile_configured",
+            "candidate",
+            _profile_summary(profile),
+        )
     st.session_state.question_num = 1
     st.session_state.main_questions_asked = 0
     st.session_state.followup_count = 0
@@ -693,43 +1195,85 @@ def begin_session(role: str):
     st.session_state.overall_summary = ""
     st.session_state.interview_ended = False
     st.session_state.interview_phase = "processing"
+    st.session_state.interview_audio_purpose = ""
     st.session_state.processing_stage = "Starting your interview..."
     st.session_state.chat_log = []
     st.session_state.transcript = []
     st.session_state.force_eval_next = False
     st.session_state.last_error = ""
-    st.session_state.turn_nonce += 1
+    st.session_state.pending_answer = ""
+    st.session_state.pending_answer_event_logged = False
+    st.session_state.voice_setup_active = False
+    st.session_state.voice_setup_step = ""
+    st.session_state.voice_setup_phase = ""
+    st.session_state.active_audio = None
+    st.session_state.audio_playing = False
 
     try:
-        ask_new_question(1)
+        _start_interview_intro(profile)
     except Exception as exc:
-        st.session_state.last_error = f"Could not start the interview: {exc}"
-        _set_phase("setup")
+        _handle_interview_start_failure(exc)
     st.rerun()
 
 
 def generate_final_report():
     _set_phase("processing", "Preparing your final interview scorecard...")
-    result = interview_graph.invoke(
-        {
-            "session_id": st.session_state.session_id,
-            "role": st.session_state.role,
-            "level": st.session_state.level,
-            "language": st.session_state.language,
-            "question_num": st.session_state.main_questions_asked,
-            "max_questions": st.session_state.max_questions,
-            "followup_count": 0,
-            "max_followups": st.session_state.max_followups,
-            "current_question": "",
-            "user_answer": "",
-            "action": "summarize",
-            "transcript": st.session_state.transcript,
-            "score": 0,
-            "feedback": "",
-            "overall_summary": "",
-        }
+    try:
+        result = interview_graph.invoke(
+            {
+                "session_id": st.session_state.session_id,
+                "role": st.session_state.role,
+                "level": st.session_state.level,
+                "years_experience": st.session_state.years_experience,
+                "skills": st.session_state.skills,
+                "language": st.session_state.language,
+                "question_num": st.session_state.main_questions_asked,
+                "max_questions": st.session_state.max_questions,
+                "followup_count": 0,
+                "max_followups": st.session_state.max_followups,
+                "current_question": "",
+                "question_category": "",
+                "user_answer": "",
+                "action": "summarize",
+                "transcript": st.session_state.transcript,
+                "score": 0,
+                "feedback": "",
+                "overall_summary": "",
+            }
+        )
+        summary = result.get("overall_summary", "")
+        if not summary:
+            raise ValueError("The LLM returned an empty final scorecard.")
+    except Exception as exc:
+        summary = (
+            "### Overall readiness\n\n"
+            "The AI summary could not be generated. Review your individual "
+            "scores and feedback below.\n\n"
+            "### Feedback across your answers\n\n"
+            "Review the per-question feedback for patterns and recurring areas "
+            "to practice.\n\n"
+            "### 2. Top 2 Strengths\n\n"
+            "Unavailable because final summary generation failed.\n\n"
+            "### 3. Top 2 Areas of Improvement\n\n"
+            "Unavailable because final summary generation failed.\n\n"
+            "### 4. Recommendations for Improvement\n\n"
+            "Review the per-answer feedback for next steps."
+        )
+        st.session_state.last_error = (
+            f"The interview is complete, but the final summary failed: {exc}"
+        )
+        _record_event("system_error", "system", st.session_state.last_error)
+    st.session_state.overall_summary = summary
+    _record_event(
+        "final_summary",
+        "interviewer",
+        st.session_state.overall_summary,
     )
-    st.session_state.overall_summary = result.get("overall_summary", "")
+    _save_profile(
+        _profile_from_state(),
+        status="completed",
+        overall_summary=summary,
+    )
     st.session_state.interview_ended = True
     st.session_state.active_audio = None
     st.session_state.audio_playing = False
@@ -742,9 +1286,24 @@ def process_answer(spoken_answer: str, force_eval: bool = False):
         st.warning("Please dictate or type an answer before submitting.")
         return
 
+    if is_repeat_question_request(spoken_answer):
+        st.session_state.chat_log.append(
+            {"role": "candidate", "text": spoken_answer, "meta": "Repeat request"}
+        )
+        _record_event("repeat_request", "candidate", spoken_answer)
+        repeat_current_question(requested_via="voice")
+        return
+
+    is_retry = (
+        st.session_state.pending_answer_event_logged
+        and st.session_state.pending_answer == spoken_answer
+    )
     st.session_state.chat_log.append(
         {"role": "candidate", "text": spoken_answer, "meta": "Your answer"}
     )
+    if not is_retry:
+        _record_event("candidate_answer", "candidate", spoken_answer)
+    st.session_state.pending_answer_event_logged = True
     st.session_state.pending_answer = ""
     _set_phase("processing", "Sending your answer to the AI interviewer...")
 
@@ -777,9 +1336,10 @@ def process_answer(spoken_answer: str, force_eval: bool = False):
             {
                 "question_num": st.session_state.question_num,
                 "question": st.session_state.current_question,
+                "question_category": st.session_state.get("question_category", ""),
                 "user_answer": spoken_answer,
                 "action": action_taken,
-                "score": result.get("score", 0),
+                "score": result.get("score") if action_taken == "evaluate" else None,
                 "feedback": result.get("feedback", ""),
             }
         )
@@ -790,6 +1350,7 @@ def process_answer(spoken_answer: str, force_eval: bool = False):
                 raise ValueError("The interviewer returned an empty follow-up question.")
 
             st.session_state.current_question = followup_question
+            _record_event("followup_question", "interviewer", followup_question)
             st.session_state.is_followup_turn = True
             st.session_state.feedback = ""
             st.session_state.turn_nonce += 1
@@ -800,25 +1361,12 @@ def process_answer(spoken_answer: str, force_eval: bool = False):
                     "meta": f"Follow-up on Question {st.session_state.question_num}",
                 }
             )
-            try:
-                audio_bytes, mime_type = synthesize_speech(
-                    followup_question, st.session_state.language
-                )
-                if not audio_bytes:
-                    raise ValueError("The TTS engine returned empty audio.")
-                st.session_state.active_audio = audio_bytes
-                st.session_state.active_audio_mime = mime_type or "audio/wav"
-                st.session_state.audio_playing = True
-                _set_phase("interviewer")
-            except Exception as exc:
-                st.session_state.active_audio = None
-                st.session_state.audio_playing = False
-                st.session_state.last_error = f"Follow-up audio unavailable: {exc}"
-                _set_phase("candidate")
+            _play_interviewer_text(followup_question, "followup")
 
         else:
             feedback = result.get("feedback", "")
             st.session_state.feedback = feedback
+            _record_event("evaluation_feedback", "interviewer", feedback)
             st.session_state.followup_count = 0
             st.session_state.is_followup_turn = False
             st.session_state.chat_log.append(
@@ -832,14 +1380,16 @@ def process_answer(spoken_answer: str, force_eval: bool = False):
                 }
             )
 
-            if st.session_state.main_questions_asked < st.session_state.max_questions:
-                next_question_num = st.session_state.main_questions_asked + 1
-                ask_new_question(next_question_num)
-            else:
-                generate_final_report()
+            _set_phase("feedback")
+            st.session_state.active_audio = None
+            st.session_state.audio_playing = False
+        st.session_state.pending_answer_event_logged = False
 
     except Exception as exc:
         st.session_state.last_error = f"We couldn't process that answer: {exc}"
+        st.session_state.pending_answer = spoken_answer
+        st.session_state.turn_nonce += 1
+        _record_event("system_error", "system", st.session_state.last_error)
         _set_phase("candidate")
         st.error(st.session_state.last_error)
 
@@ -853,6 +1403,12 @@ def reset_to_settings():
     st.session_state.interview_phase = "setup"
     st.session_state.transcript = []
     st.session_state.chat_log = []
+    st.session_state.setup_mode = "choose"
+    st.session_state.voice_setup_active = False
+    st.session_state.voice_setup_step = ""
+    st.session_state.voice_setup_phase = ""
+    st.session_state.pending_answer = ""
+    st.session_state.pending_answer_event_logged = False
     st.rerun()
 
 
@@ -871,84 +1427,344 @@ def render_interview_setup():
         ">
             <div style="font-size:1.25rem;font-weight:800;">🎯 Mock Interview Setup</div>
             <div style="font-size:0.88rem;color:#CBD5E1;margin-top:4px;">
-                Configure your target role, experience level, language, and question count.
+                        Practice role-focused questions at your chosen level, get clear feedback after each answer, and leave with a stronger sample answer and practical next steps.
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
+    if st.session_state.setup_mode == "choose":
+        st.markdown("### Choose how to set up")
+        st.caption(
+            "Voice setup is guided by the interviewer. Use Wispr Flow to answer; "
+            "the interviewer confirms your profile and asks before starting."
+        )
+        voice_col, manual_col = st.columns(2, gap="large")
+        with voice_col:
+            if st.button(
+                "🎙️ Set up by voice",
+                type="primary",
+                use_container_width=True,
+                key="choose_voice_setup",
+            ):
+                _start_voice_setup()
+        with manual_col:
+            if st.button(
+                "⌨️ Set up manually",
+                use_container_width=True,
+                key="choose_manual_setup",
+            ):
+                st.session_state.setup_mode = "manual"
+                st.rerun()
+        return
+
+    if st.session_state.setup_mode == "voice":
+        _render_voice_setup()
+        return
+
     with st.container(border=True):
-        st.markdown("### Configure Your Interview")
-        st.caption("Choose your role, experience level, language, and interview length.")
+        st.markdown("### Configure your interview")
+        st.caption("Enter the same profile the voice setup collects.")
+        experience_unit = st.radio(
+            "Experience unit",
+            ("Years", "Months"),
+            horizontal=True,
+            key="manual_experience_unit",
+        )
+        experience_value = (
+            float(st.session_state.years_experience)
+            if experience_unit == "Years"
+            else float(round(float(st.session_state.years_experience) * 12))
+        )
+        with st.form("manual_interview_setup"):
+            role = st.text_input(
+                "Target role",
+                placeholder="e.g. AI engineer",
+                max_chars=120,
+                key="manual_target_role",
+            )
+            col1, col2 = st.columns(2)
+            with col1:
+                experience_amount = st.number_input(
+                    f"Relevant experience ({experience_unit.lower()})",
+                    min_value=0.0,
+                    max_value=60.0 if experience_unit == "Years" else 720.0,
+                    value=experience_value,
+                    step=0.5 if experience_unit == "Years" else 1.0,
+                )
+                difficulty = st.selectbox(
+                    "Interview difficulty",
+                    DIFFICULTIES,
+                    index=_safe_index(DIFFICULTIES, st.session_state.level),
+                )
+                question_count = st.slider(
+                    "Number of questions",
+                    min_value=1,
+                    max_value=10,
+                    value=int(st.session_state.max_questions),
+                )
+            with col2:
+                skills_text = st.text_input(
+                    "Skills to focus on (optional)",
+                    value=", ".join(st.session_state.skills),
+                    placeholder=f"Skills relevant to {role or 'your target role'}",
+                    help="Separate skills with commas, or leave blank for questions tailored to your role.",
+                )
+                language = st.selectbox(
+                    "Interview language",
+                    settings.SUPPORTED_LANGUAGES,
+                    index=_safe_index(
+                        settings.SUPPORTED_LANGUAGES,
+                        st.session_state.language,
+                    ),
+                )
+                st.caption("Questions can be set from 1 to 10; default is 5.")
 
-        col1, col2 = st.columns(2, gap="large")
-        question_options = [1, 3, 5, 7, 10]
-
-        with col1:
-            suggested_roles = list(settings.SUGGESTED_ROLES) or ["Software Engineer"]
-            role = st.selectbox(
-                "Target Role",
-                suggested_roles,
-                index=_safe_index(suggested_roles, st.session_state.role),
-                key="setup_target_role",
+            submitted = st.form_submit_button(
+                "Start mock interview",
+                type="primary",
+                use_container_width=True,
             )
 
-            experience_levels = ["Entry-Level", "Mid-Level", "Senior-Level"]
-            level = st.selectbox(
-                "Experience Level",
-                experience_levels,
-                index=_safe_index(experience_levels, st.session_state.level),
-                key="setup_experience_level",
-            )
+        if submitted:
+            try:
+                years_experience = normalize_experience_input(
+                    experience_amount,
+                    experience_unit,
+                )
+                profile = InterviewProfile(
+                    role=role,
+                    years_experience=years_experience,
+                    difficulty=difficulty,
+                    max_questions=question_count,
+                    skills=skills_text,
+                    language=language,
+                )
+                begin_session(profile)
+            except (ValidationError, ValueError) as exc:
+                st.error(f"Check the interview details: {exc}")
 
-        with col2:
-            languages = list(settings.SUPPORTED_LANGUAGES) or ["English"]
-            language = st.selectbox(
-                "Interview Language",
-                languages,
-                index=_safe_index(languages, st.session_state.language),
-                key="setup_interview_language",
-            )
+        if st.button("Back", key="back_from_manual_setup"):
+            st.session_state.setup_mode = "choose"
+            st.rerun()
 
-            default_q_count = (
-                st.session_state.max_questions
-                if st.session_state.max_questions in question_options
-                else 3
-            )
-            question_count = st.select_slider(
-                "Number of Questions",
-                options=question_options,
-                value=default_q_count,
-                key="setup_question_count",
-            )
 
-        st.divider()
-        st.markdown("#### Your Interview Experience")
+def _render_voice_setup() -> None:
+    step = st.session_state.voice_setup_step
+    step_label = (
+        "Confirm your profile"
+        if step == "profile_confirmation"
+        else "Confirm you are ready"
+        if step == "ready_confirmation"
+        else "Update your profile"
+        if step == "profile_correction"
+        else f"Personalize your interview ({VOICE_SETUP_STEPS.index(step) + 1} of {len(VOICE_SETUP_STEPS)})"
+        if step in VOICE_SETUP_STEPS
+        else "Voice setup"
+    )
+    st.markdown(f"### 🎙️ {step_label}")
+    st.caption(
+        "The interviewer will speak each prompt. Dictate your response with "
+        "Wispr Flow; it submits after five seconds of quiet. You can also type "
+        "and use the Submit now button."
+    )
+    st.info(st.session_state.voice_setup_prompt)
 
-        feature_cols = st.columns(3)
-        with feature_cols[0]:
-            st.markdown("🎧 **Voice Questions**")
-            st.caption("Listen to questions from your AI interviewer.")
-        with feature_cols[1]:
-            st.markdown("🎙️ **Voice Answers**")
-            st.caption("Answer naturally using Wispr Flow.")
-        with feature_cols[2]:
-            st.markdown("📊 **AI Evaluation**")
-            st.caption("Get feedback and a final performance report.")
+    if st.session_state.last_error:
+        st.warning(st.session_state.last_error)
+        st.session_state.last_error = ""
 
-        st.divider()
-
-        if st.button(
-            "🚀 Start Mock Interview",
-            type="primary",
-            use_container_width=True,
-            key="start_configured_interview",
+    if st.session_state.voice_setup_phase == "speaking":
+        audio_b64 = (
+            base64.b64encode(st.session_state.active_audio).decode("utf-8")
+            if st.session_state.active_audio
+            else ""
+        )
+        result = voice_answer_component(
+            mode="interviewer",
+            audio_base64=audio_b64,
+            audio_mime=st.session_state.active_audio_mime,
+            audio_text=normalize_speech_text(st.session_state.voice_setup_prompt),
+            audio_language=_browser_voice_language(),
+            idle_seconds=5,
+            key=f"voice_setup_{st.session_state.turn_nonce}",
+            default=None,
+            height=180,
+        )
+        if (
+            isinstance(result, dict)
+            and result.get("event") == "audio_finished"
+            and st.session_state.voice_setup_phase == "speaking"
         ):
-            st.session_state.level = level
-            st.session_state.language = language
-            st.session_state.max_questions = question_count
-            begin_session(role)
+            if step == "setup_paused":
+                st.session_state.voice_setup_active = False
+                st.session_state.voice_setup_step = ""
+                st.session_state.voice_setup_phase = ""
+                st.session_state.setup_mode = "choose"
+                st.rerun()
+            st.session_state.voice_setup_phase = "listening"
+            st.session_state.turn_nonce += 1
+            st.rerun()
+
+    elif st.session_state.voice_setup_phase == "listening":
+        result = voice_answer_component(
+            mode="candidate",
+            idle_seconds=5,
+            placeholder="Dictate your response with Wispr Flow, or type it here...",
+            key=f"voice_setup_{st.session_state.turn_nonce}",
+            default=None,
+            height=180,
+        )
+        if isinstance(result, dict) and result.get("event") == "answer_submitted":
+            _handle_voice_setup_answer(
+                str(result.get("text", "")).strip(),
+                str(result.get("token", "")),
+            )
+            st.rerun()
+
+    if st.button("Cancel voice setup", key="cancel_voice_setup"):
+        st.session_state.voice_setup_active = False
+        st.session_state.voice_setup_phase = ""
+        st.session_state.voice_setup_step = ""
+        st.session_state.setup_mode = "choose"
+        repository = InterviewRepository()
+        try:
+            repository.create_or_update_session(
+                session_id=st.session_state.session_id,
+                role=st.session_state.role or "Voice setup cancelled",
+                level=st.session_state.level,
+                language=st.session_state.language,
+                years_experience=st.session_state.years_experience,
+                skills=st.session_state.skills,
+                max_questions=st.session_state.max_questions,
+                status="cancelled",
+            )
+            repository.add_event(
+                session_id=st.session_state.session_id,
+                event_type="setup_cancelled",
+                speaker="candidate",
+                content="Voice setup cancelled.",
+            )
+        finally:
+            repository.close()
+        st.rerun()
+
+
+def render_interview_history() -> None:
+    st.markdown("## 🗂️ Interview history")
+    st.caption(
+        "Saved interview transcripts are stored locally with timestamps. "
+        "Delete a session to remove its transcript and answers."
+    )
+    repository = InterviewRepository()
+    try:
+        sessions = repository.list_sessions()
+    finally:
+        repository.close()
+
+    if not sessions:
+        st.info("No interview history yet.")
+        return
+
+    session_by_id = {session.session_id: session for session in sessions}
+    session_ids = list(session_by_id)
+
+    def _session_label(session_id: str) -> str:
+        session = session_by_id[session_id]
+        role = session.role or "Interview setup"
+        return (
+            f"{role} · {session.level} · "
+            f"{format_experience(session.years_experience)} · "
+            f"{session.status} · {_format_timestamp(session.created_at)}"
+        )
+
+    selected_id = st.selectbox(
+        "Choose a saved interview",
+        options=session_ids,
+        format_func=_session_label,
+    )
+    session = session_by_id[selected_id]
+    repository = InterviewRepository()
+    try:
+        events = repository.get_events(selected_id)
+        turns = repository.get_turns(selected_id)
+    finally:
+        repository.close()
+
+    try:
+        skills = json.loads(session.skills_json or "[]")
+    except json.JSONDecodeError:
+        skills = []
+    st.write(
+        f"**Profile:** {session.role}, "
+        f"{format_experience(session.years_experience)}, "
+        f"{session.level}, {session.max_questions} questions, "
+        f"{', '.join(skills) or 'no skills listed'}, {session.language}"
+    )
+
+    interview_groups = group_interview_events(events)
+    if not interview_groups:
+        interview_groups = group_interview_turns(turns)
+    for group in interview_groups:
+        with st.container(border=True):
+            st.markdown(f"### Question {group['number']}")
+            st.markdown(f"**Question:** {group['question']['content']}")
+            st.caption(_format_timestamp(group["question"]["created_at"]))
+
+            if group["answer"]:
+                st.markdown("**Candidate answer**")
+                st.write(group["answer"]["content"] or "_No response recorded._")
+                st.caption(_format_timestamp(group["answer"]["created_at"]))
+
+            for followup in group["followups"]:
+                st.markdown("**Follow-up question**")
+                st.markdown(followup["question"]["content"])
+                st.caption(_format_timestamp(followup["question"]["created_at"]))
+                if followup["answer"]:
+                    st.markdown("**Candidate answer**")
+                    st.write(
+                        followup["answer"]["content"] or "_No response recorded._"
+                    )
+                    st.caption(_format_timestamp(followup["answer"]["created_at"]))
+
+            if group["feedback"] and group["feedback"]["content"]:
+                st.markdown("**Interviewer feedback**")
+                st.markdown(group["feedback"]["content"])
+                st.caption(_format_timestamp(group["feedback"]["created_at"]))
+
+    setup_events = [
+        event
+        for event in events
+        if event.event_type not in INTERVIEW_EVENT_TYPES
+        and event.speaker != "system"
+    ]
+    if setup_events:
+        with st.expander("Setup and introduction", expanded=False):
+            for event in setup_events:
+                label = event.event_type.replace("_", " ").capitalize()
+                speaker = "You" if event.speaker == "candidate" else "Interviewer"
+                st.markdown(f"**{speaker} · {label}**")
+                st.markdown(event.content)
+                st.caption(_format_timestamp(event.created_at))
+
+    system_events = [event for event in events if event.speaker == "system"]
+    if system_events:
+        with st.expander("Session notices", expanded=False):
+            for event in system_events:
+                st.warning(event.content)
+                st.caption(_format_timestamp(event.created_at))
+
+    if not interview_groups and not setup_events and not system_events:
+        st.caption("No transcript has been recorded for this session yet.")
+
+    if st.button("Delete this session", key=f"delete_interview_{selected_id}"):
+        delete_repository = InterviewRepository()
+        try:
+            delete_repository.delete_session(selected_id)
+        finally:
+            delete_repository.close()
+        st.rerun()
 
 
 # -----------------------------------------------------------------------------
@@ -956,11 +1772,11 @@ def render_interview_setup():
 # -----------------------------------------------------------------------------
 is_live_interview = (
     st.session_state.active_feature == "Mock Interview"
-    and st.session_state.interview_phase in {"interviewer", "candidate", "processing"}
+    and st.session_state.interview_phase
+    in {"interviewer", "candidate", "processing", "feedback"}
 )
 
-if not is_live_interview:
-    render_top_navigation()
+render_sidebar_navigation()
 
 if st.session_state.active_feature == "Home":
     render_home_page(_navigate_to)
@@ -970,43 +1786,55 @@ elif st.session_state.active_feature == "Topic Learning":
 elif st.session_state.active_feature == "Career Story Coach":
     render_career_story_coach_page()
 
-else:
-    current_question_number = min(
-        st.session_state.main_questions_asked,
-        st.session_state.max_questions,
-    )
+elif st.session_state.active_feature == "Interview History":
+    render_interview_history()
 
-    st.markdown(
-        f"""
-        <div class="studio-topbar">
-            <div>
-                <h3 style="margin:0; color:#FFFFFF;">🎙️ Live Interview Room</h3>
-                <div style="color:#CBD5E1; font-size:0.88rem;">
-                    {html.escape(str(st.session_state.role))} •
-                    {html.escape(str(st.session_state.level))} •
-                    {html.escape(str(st.session_state.language))}
+else:
+    if is_live_interview:
+        progress_label = (
+            "Introduction"
+            if st.session_state.interview_audio_purpose == "introduction"
+            else (
+                f"Question {st.session_state.question_num} / "
+                f"{st.session_state.max_questions}"
+            )
+        )
+        st.markdown(
+            f"""
+            <div class="studio-topbar">
+                <div>
+                    <h3 style="margin:0; color:#FFFFFF;">🎙️ Live Interview Room</h3>
+                    <div style="color:#CBD5E1; font-size:0.88rem;">
+                        {html.escape(str(st.session_state.role))} •
+                        {html.escape(str(st.session_state.level))} •
+                        {html.escape(str(st.session_state.language))}
+                    </div>
+                </div>
+                <div style="background:rgba(255,255,255,0.14); padding:0.45rem 0.9rem; border-radius:999px; font-size:0.85rem; font-weight:700;">
+                    {progress_label}
                 </div>
             </div>
-            <div style="background:rgba(255,255,255,0.14); padding:0.45rem 0.9rem; border-radius:999px; font-size:0.85rem; font-weight:700;">
-                Question {current_question_number} / {st.session_state.max_questions}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+            """,
+            unsafe_allow_html=True,
+        )
 
     if st.session_state.interview_phase == "setup" and not st.session_state.interview_ended:
         render_interview_setup()
 
     elif st.session_state.interview_ended or st.session_state.interview_phase == "completed":
+        if st.session_state.last_error:
+            st.warning(st.session_state.last_error)
+            st.session_state.last_error = ""
         render_interview_report(
             role=st.session_state.role,
             level=st.session_state.level,
             language=st.session_state.language,
+            years_experience=st.session_state.years_experience,
+            skills=st.session_state.skills,
             max_questions=st.session_state.max_questions,
             overall_summary=st.session_state.overall_summary,
             transcript=st.session_state.transcript,
-            on_restart=lambda: begin_session(st.session_state.role),
+            on_restart=lambda: begin_session(_profile_from_state()),
             on_change_settings=reset_to_settings,
         )
 
@@ -1025,14 +1853,26 @@ else:
                 unsafe_allow_html=True,
             )
         elif phase == "interviewer":
-            st.markdown(
-                '<div class="info-banner">🔊 <b>Interviewer turn:</b> Listen to the question. '
-                "The candidate panel will activate automatically when the audio ends.</div>",
-                unsafe_allow_html=True,
-            )
+            if st.session_state.interview_audio_purpose == "introduction":
+                st.markdown(
+                    '<div class="info-banner">🔊 <b>Getting started:</b> Listen to the interview overview. '
+                    "Your first question will follow.</div>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="info-banner">🔊 <b>Interviewer turn:</b> Listen to the question. '
+                    "Your answer panel activates when it finishes.</div>",
+                    unsafe_allow_html=True,
+                )
         elif phase == "candidate":
             st.success(
                 "Your turn — activate Wispr Flow with your usual shortcut and speak your answer."
+            )
+        elif phase == "feedback":
+            st.success(
+                f"Your answer to Question {st.session_state.question_num} "
+                "has been reviewed."
             )
 
         if st.session_state.last_error:
@@ -1060,15 +1900,21 @@ else:
                 else "split-card"
             )
             ai_status = (
-                "🔊 Question ready — listen to the interviewer"
+                "🔊 Listen to the interviewer"
                 if is_interviewer_turn
                 else "Interviewer"
             )
-            turn_label = (
-                f"Follow-up • Question {st.session_state.question_num}"
-                if st.session_state.is_followup_turn
-                else f"Question {st.session_state.main_questions_asked} of {st.session_state.max_questions}"
-            )
+            if st.session_state.interview_audio_purpose == "introduction":
+                turn_label = "Interview introduction"
+            elif st.session_state.interview_audio_purpose == "repeat":
+                turn_label = f"Repeat • Question {st.session_state.question_num}"
+            elif st.session_state.is_followup_turn:
+                turn_label = f"Follow-up • Question {st.session_state.question_num}"
+            else:
+                turn_label = (
+                    f"Question {st.session_state.question_num} of "
+                    f"{st.session_state.max_questions}"
+                )
             safe_question = html.escape(str(st.session_state.current_question))
 
             st.markdown(
@@ -1079,7 +1925,7 @@ else:
                             <div class="peer-identity">
                                 <div class="peer-avatar avatar-ai">👔</div>
                                 <div>
-                                    <div style="font-weight:800; font-size:1.05rem; color:#0F172A;">Alex • Interviewer</div>
+                                    <div style="font-weight:800; font-size:1.05rem; color:#0F172A;">Interviewer</div>
                                     <div style="font-size:0.8rem; color:#64748B; font-weight:600;">{turn_label}</div>
                                 </div>
                             </div>
@@ -1089,23 +1935,29 @@ else:
                         <div class="question-bubble">“{safe_question}”</div>
                     </div>
                     <div style="font-size:0.82rem; color:#64748B;">
-                        Listen to the question. You can replay the audio if needed.
+                        {"Review your feedback before continuing." if phase == "feedback" else "Take your time. Say “repeat question” or use the Repeat question button to hear it again."}
                     </div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
-            if is_interviewer_turn and st.session_state.active_audio:
-                audio_b64 = base64.b64encode(st.session_state.active_audio).decode("utf-8")
+            if is_interviewer_turn:
+                audio_b64 = (
+                    base64.b64encode(st.session_state.active_audio).decode("utf-8")
+                    if st.session_state.active_audio
+                    else ""
+                )
                 audio_result = voice_answer_component(
                     mode="interviewer",
                     audio_base64=audio_b64,
                     audio_mime=st.session_state.active_audio_mime,
+                    audio_text=normalize_speech_text(st.session_state.current_question),
+                    audio_language=_browser_voice_language(),
                     idle_seconds=5,
                     key=f"voice_interaction_{st.session_state.turn_nonce}",
                     default=None,
-                    height=110,
+                    height=180,
                 )
                 if (
                     isinstance(audio_result, dict)
@@ -1113,17 +1965,33 @@ else:
                     and st.session_state.audio_playing
                 ):
                     st.session_state.audio_playing = False
-                    _set_phase("candidate")
+                    audio_purpose = st.session_state.interview_audio_purpose
+                    if audio_purpose == "introduction":
+                        try:
+                            ask_new_question(1)
+                        except Exception as exc:
+                            _handle_interview_start_failure(exc)
+                    else:
+                        _set_phase("candidate")
                     st.rerun()
-            elif is_interviewer_turn and not st.session_state.active_audio:
-                st.session_state.audio_playing = False
-                _set_phase("candidate")
-                st.rerun()
+
+            if is_candidate_turn:
+                if st.button(
+                    "🔁 Repeat question",
+                    key=f"repeat_question_{st.session_state.turn_nonce}",
+                    use_container_width=True,
+                ):
+                    repeat_current_question()
+                    st.rerun()
 
         with right_col:
             if is_processing:
                 candidate_card_class = "split-card split-card-processing"
                 candidate_status = "⚙️ Your answer is being processed"
+                candidate_wave = ""
+            elif phase == "feedback":
+                candidate_card_class = "split-card"
+                candidate_status = "Your answer feedback"
                 candidate_wave = ""
             elif is_candidate_turn:
                 candidate_card_class = "split-card split-card-active-user"
@@ -1150,8 +2018,7 @@ else:
                         </div>
                         <div style="font-size:0.9rem; font-weight:700; color:#0F172A;">{candidate_status}</div>
                         <div style="font-size:0.83rem; color:#475569; margin-top:0.6rem;">
-                            Activate Wispr Flow using your normal shortcut and speak naturally.
-                            After 5 seconds without new dictated text, your answer submits automatically.
+                            {"Review your score, feedback, and stronger sample answer below." if phase == "feedback" else "Activate Wispr Flow using your normal shortcut and speak naturally. After 5 seconds without new dictated text, your answer submits automatically."}
                         </div>
                     </div>
                 </div>
@@ -1159,44 +2026,65 @@ else:
                 unsafe_allow_html=True,
             )
 
-            if is_candidate_turn:
-                answer_key = f"candidate_answer_{st.session_state.turn_nonce}"
-
-                with st.form(
-                    key=f"candidate_answer_form_{st.session_state.turn_nonce}",
-                    clear_on_submit=False,
-                ):
-                    candidate_answer = st.text_area(
-                        "Your answer",
-                        placeholder=(
-                            "Wispr Flow dictation will appear here. "
-                            "You can also type your answer..."
-                        ),
-                        key=answer_key,
-                        height=150,
-                        label_visibility="collapsed",
-                    )
-
-                    submitted = st.form_submit_button(
-                        "Submit answer",
+            if phase == "feedback":
+                st.markdown(
+                    f"### Feedback for Question {st.session_state.question_num}"
+                )
+                st.markdown(st.session_state.feedback)
+                if st.session_state.main_questions_asked < st.session_state.max_questions:
+                    next_question_num = st.session_state.main_questions_asked + 1
+                    if st.button(
+                        f"Continue to Question {next_question_num}",
                         type="primary",
-                        use_container_width=True,
-                    )
-
-                # Focus the native Streamlit textbox and enable 5-second idle submission.
-                _focus_and_idle_submit_answer(
-                    nonce=st.session_state.turn_nonce,
+                        width="stretch",
+                        key=f"continue_after_feedback_{st.session_state.question_num}",
+                    ):
+                        try:
+                            ask_new_question(next_question_num)
+                        except Exception as exc:
+                            st.session_state.last_error = (
+                                "Your answer was evaluated, but the next question "
+                                f"could not be generated: {exc}"
+                            )
+                            _record_event(
+                                "system_error",
+                                "system",
+                                st.session_state.last_error,
+                            )
+                            generate_final_report()
+                        st.rerun()
+                elif st.button(
+                    "View your final scorecard",
+                    type="primary",
+                    width="stretch",
+                    key=f"view_scorecard_{st.session_state.question_num}",
+                ):
+                    generate_final_report()
+                    st.rerun()
+            elif is_candidate_turn:
+                component_result = voice_answer_component(
+                    mode="candidate",
                     idle_seconds=5,
+                    placeholder=(
+                        "Wispr Flow dictation will appear here. "
+                        "You can also type your answer..."
+                    ),
+                    initial_text=st.session_state.pending_answer,
+                    key=f"voice_interaction_{st.session_state.turn_nonce}",
+                    default=None,
+                    height=180,
                 )
 
-                if submitted:
-                    if candidate_answer.strip():
-                        process_answer(candidate_answer)
+                if (
+                    isinstance(component_result, dict)
+                    and component_result.get("event") == "answer_submitted"
+                ):
+                    answer = str(component_result.get("text", "")).strip()
+                    if answer:
+                        process_answer(answer)
                         st.rerun()
-                    else:
-                        st.warning("Please dictate or type an answer before submitting.")
 
-            else:
+            elif phase != "feedback":
                 st.info(
                     "The candidate input activates automatically after the interviewer finishes asking the question."
                 )

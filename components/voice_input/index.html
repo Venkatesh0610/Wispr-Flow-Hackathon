@@ -179,7 +179,7 @@ textarea:focus {
 
     <!-- INTERVIEWER VIEW -->
     <div id="aiView" class="hidden">
-        <div class="label">Alex · Interviewer speaking</div>
+        <div class="label">Interviewer speaking</div>
 
         <div class="visualizer">
             <span class="bar"></span>
@@ -258,6 +258,9 @@ textarea:focus {
 
     let audioFinished = false;
     let currentAudioSource = "";
+    let audioText = "";
+    let audioLanguage = "en-US";
+    let fallbackSpeaking = false;
 
     let focusRetryTimers = [];
 
@@ -274,7 +277,7 @@ textarea:focus {
     }
 
     function setHeight() {
-        const height = mode === "candidate" ? 275 : 105;
+        const height = mode === "candidate" ? 275 : 180;
         send("streamlit:setFrameHeight", { height: height });
     }
 
@@ -463,7 +466,7 @@ textarea:focus {
         });
     }
 
-    function activateCandidate() {
+    function activateCandidate(initialText) {
         resetTimers();
         cancelFocusRetries();
 
@@ -474,15 +477,16 @@ textarea:focus {
 
         textarea.disabled = false;
         textarea.readOnly = false;
-        textarea.value = "";
-        lastValue = "";
+        textarea.value = initialText;
+        lastValue = initialText;
         submitted = false;
-        submitBtn.disabled = true;
-        count.textContent = "0 characters";
+        submitBtn.disabled = !initialText.trim();
+        count.textContent = initialText.length + " characters";
 
         setHeight();
         renderStatus("Activating answer box...", false);
         startValueWatcher();
+        startIdleTimer();
         scheduleCandidateAutoClick();
     }
 
@@ -492,8 +496,41 @@ textarea:focus {
             await audio.play();
             aiStatus.textContent = "Interviewer is speaking...";
         } catch (error) {
-            playBtn.classList.remove("hidden");
-            aiStatus.textContent = "Click play to hear the interview question.";
+            if (!speakQuestionWithBrowserVoice()) {
+                playBtn.classList.remove("hidden");
+                aiStatus.textContent = "Click play to hear the interview question.";
+            }
+        }
+    }
+
+    function speakQuestionWithBrowserVoice() {
+        if (
+            !audioText ||
+            !("speechSynthesis" in window) ||
+            typeof SpeechSynthesisUtterance !== "function"
+        ) {
+            return false;
+        }
+        if (fallbackSpeaking) {
+            return true;
+        }
+        try {
+            window.speechSynthesis.cancel();
+            fallbackSpeaking = true;
+            const utterance = new SpeechSynthesisUtterance(audioText);
+            utterance.lang = audioLanguage;
+            utterance.onend = notifyAudioFinished;
+            utterance.onerror = function () {
+                fallbackSpeaking = false;
+                aiStatus.textContent = "Audio could not be played. Your turn!";
+                notifyAudioFinished();
+            };
+            aiStatus.textContent = "Using your device's voice to read the question...";
+            window.speechSynthesis.speak(utterance);
+            return true;
+        } catch (error) {
+            fallbackSpeaking = false;
+            return false;
         }
     }
 
@@ -501,6 +538,7 @@ textarea:focus {
         if (audioFinished) {
             return;
         }
+        fallbackSpeaking = false;
         audioFinished = true;
         aiStatus.textContent = "Question completed. Your turn!";
         sendValue({
@@ -511,8 +549,10 @@ textarea:focus {
 
     audio.addEventListener("ended", notifyAudioFinished);
     audio.addEventListener("error", function () {
-        aiStatus.textContent = "Audio could not be played. Your turn!";
-        notifyAudioFinished();
+        if (!speakQuestionWithBrowserVoice()) {
+            aiStatus.textContent = "Audio could not be played. Your turn!";
+            notifyAudioFinished();
+        }
     });
 
     playBtn.addEventListener("click", playQuestion);
@@ -543,6 +583,8 @@ textarea:focus {
 
         const args = data.args || {};
         idleSeconds = Number(args.idle_seconds || 5);
+        audioText = String(args.audio_text || "");
+        audioLanguage = String(args.audio_language || "en-US");
 
         if (args.mode === "interviewer") {
             cancelFocusRetries();
@@ -567,12 +609,19 @@ textarea:focus {
                 audioFinished = false;
                 audio.pause();
                 audio.currentTime = 0;
+                window.speechSynthesis && window.speechSynthesis.cancel();
+                fallbackSpeaking = false;
                 audio.src = "data:" + mime + ";base64," + source;
                 playQuestion();
+            } else if (!source && !audioFinished) {
+                if (!speakQuestionWithBrowserVoice()) {
+                    aiStatus.textContent = "Audio unavailable; question is shown as text.";
+                    notifyAudioFinished();
+                }
             }
         } else if (args.mode === "candidate") {
             if (mode !== "candidate") {
-                activateCandidate();
+                activateCandidate(String(args.initial_text || ""));
             } else {
                 scheduleCandidateAutoClick();
             }

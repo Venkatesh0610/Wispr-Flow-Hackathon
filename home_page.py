@@ -637,7 +637,17 @@ def render_home_page(on_navigate):
                     unsafe_allow_html=True,
                 )
 
-    # -------------------------------------------------
+    with st.container(border=True):
+        st.markdown("### About Us · Team SUDO")
+        st.caption("Meet the team behind VoiceLearn AI.")
+        member_one, member_two = st.columns(2, gap="large")
+        with member_one:
+            st.markdown("**A Venkatesh**")
+            st.caption("AI & Voice Architecture")
+        with member_two:
+            st.markdown("**Deeksha**")
+            st.caption("Experience & Learning Flow")
+
     # FOOTER
     # -------------------------------------------------
     st.markdown(

@@ -1,14 +1,47 @@
 import asyncio
 import os
+import re
 import tempfile
 from typing import Optional, Tuple
 from config.settings import settings
 
-VOICE_BY_LANGUAGE = {
-    "English": "en-US-AriaNeural",
-    "Hindi": "hi-IN-SwaraNeural",
-    "Hinglish": "en-IN-NeerjaNeural",
+VOICE_OPTIONS_BY_LANGUAGE = {
+    "English": {
+        "Aria (US)": "en-US-AriaNeural",
+        "Jenny (US)": "en-US-JennyNeural",
+        "Guy (US)": "en-US-GuyNeural",
+    },
+    "Hindi": {
+        "Swara (India)": "hi-IN-SwaraNeural",
+        "Madhur (India)": "hi-IN-MadhurNeural",
+    },
+    "Hinglish": {
+        "Neerja (India)": "en-IN-NeerjaNeural",
+        "Prabhat (India)": "en-IN-PrabhatNeural",
+    },
 }
+
+
+def default_voice_for_language(language: str) -> str:
+    options = VOICE_OPTIONS_BY_LANGUAGE.get(
+        language,
+        VOICE_OPTIONS_BY_LANGUAGE["English"],
+    )
+    configured_voice = settings.TTS_VOICE
+    if configured_voice in options.values():
+        return configured_voice
+    return next(iter(options.values()))
+
+
+def normalize_speech_text(text: str) -> str:
+    """Make common technical abbreviations clearer in spoken audio only."""
+    spoken = re.sub(r"\be\.g\.(?=\s|,|$)", "for example", text, flags=re.IGNORECASE)
+    spoken = re.sub(r"\bi\.e\.(?=\s|,|$)", "that is", spoken, flags=re.IGNORECASE)
+    spoken = re.sub(r"\bRAG\b", "rag", spoken, flags=re.IGNORECASE)
+    spoken = re.sub(r"\bLLMs\b", "large language models", spoken, flags=re.IGNORECASE)
+    spoken = re.sub(r"\bLLM\b", "large language model", spoken, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", spoken).strip()
+
 
 def _clean_text(text: str) -> str:
     return text.replace("#", "").replace("*", "").replace("`", "").replace(">", "").strip()
@@ -46,23 +79,27 @@ def _pyttsx3_bytes(text: str) -> Optional[bytes]:
             os.remove(wav_path)
     return None
 
-def synthesize_speech(text: str, language: str = "English") -> Tuple[Optional[bytes], str]:
+def synthesize_speech(
+    text: str,
+    language: str = "English",
+    voice: Optional[str] = None,
+) -> Tuple[Optional[bytes], str]:
     """
     Generates speech audio bytes using open-source edge-tts (default) or local pyttsx3.
     Returns (audio_bytes, mime_type).
     """
-    clean = _clean_text(text)
+    clean = _clean_text(normalize_speech_text(text))
     if not clean:
         return None, ""
 
     preferred_engine = settings.TTS_ENGINE.lower().strip()
-    voice = VOICE_BY_LANGUAGE.get(language, settings.TTS_VOICE)
+    selected_voice = voice or default_voice_for_language(language)
 
     if preferred_engine == "edge-tts":
         try:
             loop = asyncio.new_event_loop()
             try:
-                data = loop.run_until_complete(_edge_tts_bytes(clean, voice))
+                data = loop.run_until_complete(_edge_tts_bytes(clean, selected_voice))
             finally:
                 loop.close()
             if data:
