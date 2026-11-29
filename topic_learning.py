@@ -9,14 +9,13 @@ from voice.tts import synthesize_speech
 
 
 def _focus_topic_input(nonce: int, delay_ms: int = 160):
-    """Automatically focuses the Topic Learning text input."""
-    components.html(
+    """Places the input cursor automatically inside the Topic Learning text input."""
+    st.html(
         f"""
         <script>
         (function() {{
             const nonce = "{nonce}";
-            const doc = window.parent.document;
-
+            const doc = document;
             function focusBox() {{
                 const inputs = Array.from(
                     doc.querySelectorAll('input[type="text"], textarea')
@@ -62,7 +61,7 @@ def _focus_topic_input(nonce: int, delay_ms: int = 160):
         }})();
         </script>
         """,
-        height=0,
+        unsafe_allow_javascript=True,
     )
 
 
@@ -273,7 +272,13 @@ Keep the tone encouraging, clear, and easy to follow when read aloud.
 """
 
 
-def _explain_topic(topic: str, depth: str, language: str, prior_qa: list[dict]) -> tuple[str, bytes | None, str]:
+def _explain_topic(
+    topic: str,
+    depth: str,
+    language: str,
+    prior_qa: list[dict],
+    voice: str | None = None,
+) -> tuple[str, bytes | None, str]:
     prompt = _build_topic_prompt(topic=topic, depth=depth, language=language, prior_qa=prior_qa)
     try:
         llm = get_llm(temperature=0.4)
@@ -300,7 +305,7 @@ def _explain_topic(topic: str, depth: str, language: str, prior_qa: list[dict]) 
     audio_bytes = None
     mime_type = "audio/wav"
     try:
-        audio_bytes, mime = synthesize_speech(spoken_script, language)
+        audio_bytes, mime = synthesize_speech(spoken_script, language, voice=voice)
         if audio_bytes:
             mime_type = mime or "audio/wav"
     except Exception:
@@ -321,10 +326,30 @@ def render_topic_learning_page(voice_answer_component=None):
         "tl_history": [],
         "tl_nonce": 0,
         "tl_pending_topic": "",
+        "tl_scroll_to_top": False,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+    if st.session_state.tl_scroll_to_top:
+        st.html(
+            """
+            <script>
+            (function() {
+                const scrollPageToTop = () => {
+                    window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+                    document.documentElement.scrollTop = 0;
+                    document.body.scrollTop = 0;
+                };
+                requestAnimationFrame(scrollPageToTop);
+                setTimeout(scrollPageToTop, 80);
+            })();
+            </script>
+            """,
+            unsafe_allow_javascript=True,
+        )
+        st.session_state.tl_scroll_to_top = False
 
     st.markdown(
         """
@@ -458,6 +483,7 @@ def render_topic_learning_page(voice_answer_component=None):
                 depth=st.session_state.tl_depth,
                 language=st.session_state.tl_language,
                 prior_qa=st.session_state.tl_history,
+                voice=st.session_state.get("tts_voice"),
             )
         st.session_state.tl_current_topic = topic_to_explain
         st.session_state.tl_current_explanation = explanation

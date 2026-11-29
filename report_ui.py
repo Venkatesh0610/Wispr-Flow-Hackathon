@@ -1,5 +1,8 @@
+import html
 import re
 import streamlit as st
+
+from interview_profile import format_experience
 
 FILLER_WORDS = ("um", "uh", "like", "basically", "actually", "literally", "well")
 
@@ -56,10 +59,48 @@ def _score_ring_svg(score_10: float, label: str = "SCORE", sub: str = "GOOD") ->
 def _extract_section(markdown_text: str, headings: list[str], default_text: str) -> str:
     if not markdown_text:
         return default_text
-    pattern = r"(?i)(?:\*\*|###?\s*)?(?:" + "|".join(re.escape(h) for h in headings) + r")(?:\*\*)?\s*:?\s*(.+?)(?=(?:\n(?:\*\*|###?\s*)?[A-Z][A-Za-z\s]{2,30}(?:\*\*)?\s*:)|\Z)"
-    m = re.search(pattern, markdown_text, flags=re.DOTALL)
-    if m:
-        cleaned = m.group(1).strip()
+    expected_headings = {heading.strip().casefold() for heading in headings}
+
+    def parse_heading(line: str) -> tuple[str, str] | None:
+        stripped = line.strip()
+        markdown_heading = re.match(r"^#{1,6}\s+(.+?)\s*$", stripped)
+        if markdown_heading:
+            title = re.sub(
+                r"^\d+[.)]\s*",
+                "",
+                markdown_heading.group(1).strip(),
+            )
+            return title.rstrip(":").casefold(), ""
+
+        bold_heading = re.match(r"^\*\*(.+?)\*\*:?\s*(.*)$", stripped)
+        if bold_heading:
+            title = re.sub(
+                r"^\d+[.)]\s*",
+                "",
+                bold_heading.group(1).strip(),
+            )
+            return (
+                title.rstrip(":").casefold(),
+                bold_heading.group(2).strip(),
+            )
+        return None
+
+    lines = markdown_text.splitlines()
+    for index, line in enumerate(lines):
+        parsed = parse_heading(line)
+        if not parsed or parsed[0] not in expected_headings:
+            continue
+
+        section_lines = [parsed[1]] if parsed[1] else []
+        for following_line in lines[index + 1 :]:
+            next_heading = parse_heading(following_line)
+            if next_heading and (
+                following_line.lstrip().startswith("#")
+                or following_line.strip().startswith("**")
+            ):
+                break
+            section_lines.append(following_line)
+        cleaned = "\n".join(section_lines).strip()
         if cleaned:
             return cleaned
     return default_text
@@ -69,6 +110,8 @@ def render_interview_report(
     role: str,
     level: str,
     language: str,
+    years_experience: float,
+    skills: list[str],
     max_questions: int,
     overall_summary: str,
     transcript: list[dict],
@@ -76,25 +119,47 @@ def render_interview_report(
     on_change_settings,
 ):
     eval_turns = [t for t in transcript if t.get("action") == "evaluate"]
-    scores = [float(t.get("score", 0)) for t in eval_turns if float(t.get("score", 0)) > 0]
-    avg_10 = round(sum(scores) / len(scores), 1) if scores else 7.0
+    scores = [float(t.get("score") or 0) for t in eval_turns]
+    avg_10 = round(sum(scores) / len(scores), 1) if scores else 0.0
     overall_pct = int(round((avg_10 / 10.0) * 100))
     domain_100 = int(round(min(100, max(0, avg_10 * 10))))
+    safe_skills = ", ".join(html.escape(skill) for skill in skills) or "None listed"
 
     strengths_md = _extract_section(
         overall_summary,
-        ["Top 2 Strengths", "Strengths", "What went well"],
-        "Clear structure and willingness to walk through real scenarios.",
+        [
+            "Top 2 Strengths",
+            "Strengths",
+            "What you did well",
+            "What went well",
+        ],
+        "No strengths summary was available for this interview.",
     )
     weaknesses_md = _extract_section(
         overall_summary,
-        ["Top 2 Areas of Improvement", "Weakness", "Weaknesses", "How to improve"],
-        "Add more concrete metrics, trade-offs, and concise examples when answering.",
+        [
+            "Top 2 Areas of Improvement",
+            "Weakness",
+            "Weaknesses",
+            "How you can improve",
+            "How to improve",
+        ],
+        "No improvement summary was available for this interview.",
     )
     insights_md = _extract_section(
         overall_summary,
         ["Recommendations for Improvement", "Pro Insights", "Next Steps"],
-        "Structure answers with Context → Action → Impact and keep pauses intentional.",
+        "No recommendations were available for this interview.",
+    )
+    readiness_md = _extract_section(
+        overall_summary,
+        ["Overall readiness"],
+        "No overall readiness assessment was available for this interview.",
+    )
+    cross_answer_feedback_md = _extract_section(
+        overall_summary,
+        ["Feedback across your answers"],
+        "No cross-answer feedback was available for this interview.",
     )
 
     st.markdown(
@@ -153,11 +218,12 @@ def render_interview_report(
         f"""
         <div class="rep-dark-banner">
             <div style="font-size:0.78rem; text-transform:uppercase; letter-spacing:0.08em; color:#34D399; font-weight:800;">
-                Interview Completed • {role} ({level} • {language})
+                Interview Completed • {html.escape(role)} ({html.escape(format_experience(years_experience))} • {html.escape(level)} • {html.escape(language)})
             </div>
             <h2 style="margin:0.25rem 0; color:#FFFFFF;">Actionable Feedback &amp; Performance KPIs</h2>
             <div style="color:#CBD5E1; font-size:0.92rem;">
-                Completed all <b>{max_questions}</b> selected questions. Review your overall readiness, domain score, and per-question metrics below.
+                Focus skills: {safe_skills}. Completed {len(eval_turns)} of {max_questions} selected questions.
+                Review your readiness, score, and per-question analysis below.
             </div>
         </div>
         """,
@@ -180,7 +246,7 @@ def render_interview_report(
             <div class="rep-kpi-dark">
                 <div style="font-weight:700; font-size:0.95rem; margin-bottom:0.65rem;">Overall Score</div>
                 <div style="font-size:2.3rem; font-weight:800; color:#10B981;">{overall_pct}%</div>
-                <div style="font-size:0.8rem; color:#94A3B8; margin-top:0.35rem;">Avg {avg_10}/10 across {len(eval_turns)} Q(s)</div>
+                <div style="font-size:0.8rem; color:#94A3B8; margin-top:0.35rem;">Avg {avg_10}/10 across {len(eval_turns)} evaluated answer(s)</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -190,13 +256,19 @@ def render_interview_report(
         st.markdown(
             f"""
             <div class="rep-kpi-dark">
-                <div style="font-weight:700; font-size:0.95rem; margin-bottom:0.65rem;">Domain Knowledge</div>
+                <div style="font-weight:700; font-size:0.95rem; margin-bottom:0.65rem;">Normalized Score</div>
                 <div style="font-size:2.3rem; font-weight:800; color:#38BDF8;">{domain_100}<span style="font-size:1rem; color:#94A3B8;">/100</span></div>
-                <div style="font-size:0.8rem; color:#94A3B8; margin-top:0.35rem;">Role alignment &amp; depth</div>
+                <div style="font-size:0.8rem; color:#94A3B8; margin-top:0.35rem;">Average answer score × 10</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+    with st.container(border=True):
+        st.markdown("### Overall readiness")
+        st.markdown(readiness_md)
+        st.markdown("### Feedback across your answers")
+        st.markdown(cross_answer_feedback_md)
 
     st.markdown("### Per-Question Analysis & Speaking Metrics")
 
@@ -205,13 +277,18 @@ def render_interview_report(
         q_text = turn.get("question", "")
         ans_text = turn.get("user_answer", "")
         fb_text = turn.get("feedback", "")
-        q_score = float(turn.get("score", 0))
+        raw_score = turn.get("score")
+        q_score = float(raw_score) if raw_score is not None else 0.0
         q_num = turn.get("question_num", idx)
         is_fu = turn.get("action") == "followup"
 
         sub_tag = "STRONG" if q_score >= 8.0 else ("GOOD" if q_score >= 6.0 else ("PROBE" if is_fu else "NEEDS WORK"))
         wpm = _estimate_wpm(ans_text, turn.get("duration_sec"))
-        filler_total, filler_map = _count_filler_words(ans_text)
+        filler_total, filler_map = (
+            _count_filler_words(ans_text)
+            if language == "English"
+            else (0, {})
+        )
 
         expected_match = re.search(
             r"(?i)(?:\*\*Stronger sample answer:\*\*|Stronger sample answer:)\s*(.+)",
@@ -232,12 +309,19 @@ def render_interview_report(
             st.write(ans_text or "_No response recorded._")
 
             if fb_text:
-                st.markdown("**Our feedback**")
+                st.markdown("**Your feedback**")
                 st.markdown(fb_text)
 
         with ring_col:
-            st.markdown("<div style='text-align:center; font-weight:700; color:#0F172A;'>Question Score</div>", unsafe_allow_html=True)
-            st.markdown(_score_ring_svg(q_score, label="SCORE", sub=sub_tag), unsafe_allow_html=True)
+            if is_fu:
+                st.markdown(
+                    "<div style='text-align:center; font-weight:700; color:#0F172A;'>Follow-up probe</div>",
+                    unsafe_allow_html=True,
+                )
+                st.caption("This answer was probed, not scored separately.")
+            else:
+                st.markdown("<div style='text-align:center; font-weight:700; color:#0F172A;'>Question Score</div>", unsafe_allow_html=True)
+                st.markdown(_score_ring_svg(q_score, label="SCORE", sub=sub_tag), unsafe_allow_html=True)
 
         if expected_ans:
             with st.expander("💡 Expected / Stronger Sample Answer"):
@@ -251,10 +335,10 @@ def render_interview_report(
             st.markdown(
                 f"""
                 <div class="rep-metric-tile">
-                    <div style="font-weight:700; font-size:0.9rem; color:#0F172A; margin-bottom:0.4rem;">⚡ Speaking Speed</div>
-                    <div style="font-size:1.65rem; font-weight:800; color:#0F172A;">{wpm} <span style="font-size:0.82rem; font-weight:500; color:#64748B;">words / min</span></div>
+                    <div style="font-weight:700; font-size:0.9rem; color:#0F172A; margin-bottom:0.4rem;">⚡ Estimated Pace</div>
+                    <div style="font-size:1.65rem; font-weight:800; color:#0F172A;">{wpm} <span style="font-size:0.82rem; font-weight:500; color:#64748B;">estimated words / min</span></div>
                     <div style="margin-top:0.35rem; font-size:0.78rem; font-weight:700; color:#047857;">{pace_badge}</div>
-                    <div style="font-size:0.74rem; color:#64748B; margin-top:0.25rem;">Target 120–160 words / min</div>
+                    <div style="font-size:0.74rem; color:#64748B; margin-top:0.25rem;">Estimate from text length; audio duration is not recorded.</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -267,9 +351,9 @@ def render_interview_report(
             st.markdown(
                 f"""
                 <div class="rep-metric-tile">
-                    <div style="font-weight:700; font-size:0.9rem; color:#0F172A; margin-bottom:0.4rem;">💬 Filler Words</div>
+                    <div style="font-weight:700; font-size:0.9rem; color:#0F172A; margin-bottom:0.4rem;">💬 English Filler Words</div>
                     <div style="font-size:1.65rem; font-weight:800; color:#0F172A;">{filler_total} <span style="font-size:0.82rem; font-weight:500; color:#64748B;">detected</span></div>
-                    <div style="font-size:0.72rem; font-weight:700; color:#64748B; margin-top:0.35rem; text-transform:uppercase;">Words you used</div>
+                    <div style="font-size:0.72rem; font-weight:700; color:#64748B; margin-top:0.35rem; text-transform:uppercase;">Text heuristic; non-English fillers are not measured</div>
                     <div>{chips_html}</div>
                 </div>
                 """,
@@ -285,7 +369,7 @@ def render_interview_report(
                     <div style="font-weight:700; font-size:0.9rem; color:#0F172A; margin-bottom:0.4rem;">📏 Answer Depth</div>
                     <div style="font-size:1.65rem; font-weight:800; color:#0F172A;">{word_len} <span style="font-size:0.82rem; font-weight:500; color:#64748B;">words</span></div>
                     <div style="margin-top:0.35rem; font-size:0.78rem; font-weight:700; color:#4338CA;">{depth_label} Response</div>
-                    <div style="font-size:0.74rem; color:#64748B; margin-top:0.25rem;">Includes examples &amp; reasoning</div>
+                    <div style="font-size:0.74rem; color:#64748B; margin-top:0.25rem;">Based on response length only.</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
