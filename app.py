@@ -77,6 +77,236 @@ voice_answer_component = components.declare_component(
 )
 
 
+def _focus_interview_textarea(nonce: int, delay_ms: int = 160) -> None:
+    """Places the cursor automatically inside the native Mock Interview textarea."""
+    st.html(
+        f"""
+        <script>
+        (function() {{
+            const nonce = "{nonce}";
+            const doc = document;
+
+            function focusInterviewBox() {{
+                const inputs = Array.from(
+                    doc.querySelectorAll("textarea")
+                ).filter((el) => {{
+                    const rect = el.getBoundingClientRect();
+                    const label = (el.getAttribute("aria-label") || "").toLowerCase();
+                    const placeholder = (el.placeholder || "").toLowerCase();
+                    return (
+                        rect.width > 0 &&
+                        rect.height > 0 &&
+                        (
+                            label.includes("your answer") ||
+                            label.includes("wispr flow") ||
+                            placeholder.includes("wispr flow")
+                        )
+                    );
+                }});
+
+                if (inputs.length > 0) {{
+                    const target = inputs[0];
+                    if (
+                        target.dataset.miFocusedNonce !== nonce ||
+                        doc.activeElement !== target
+                    ) {{
+                        target.dataset.miFocusedNonce = nonce;
+                        try {{
+                            target.focus({{ preventScroll: true }});
+                        }} catch (e) {{
+                            target.focus();
+                        }}
+                        const len = target.value.length;
+                        try {{
+                            target.setSelectionRange(len, len);
+                        }} catch (e) {{}}
+                    }}
+                }}
+            }}
+
+            setTimeout(focusInterviewBox, {int(delay_ms)});
+            setTimeout(focusInterviewBox, {int(delay_ms) + 250});
+        }})();
+        </script>
+        """,
+        unsafe_allow_javascript=True,
+    )
+
+
+def _interview_auto_submit_timer(
+    nonce: int,
+    idle_seconds: int = 5,
+    button_label: str = "Submit answer",
+) -> None:
+    """Watches the native Streamlit textarea and clicks Submit after idle_seconds."""
+    safe_btn_label = json.dumps(button_label.lower())
+    components.html(
+        f"""
+        <div style="
+            display:flex;
+            align-items:center;
+            gap:10px;
+            font-family:'Plus Jakarta Sans',system-ui,sans-serif;
+            color:#475569;
+            font-size:13px;
+            padding:4px 2px;
+        ">
+            <span id="mi-timer-icon">🎙️</span>
+            <span id="mi-timer-status">Cursor active — dictate with Wispr Flow (auto-submits after {int(idle_seconds)}s pause)</span>
+            <span id="mi-timer-count" style="
+                display:none;
+                background:#ECFDF5;
+                color:#047857;
+                padding:3px 10px;
+                border-radius:999px;
+                font-weight:800;
+            "></span>
+        </div>
+
+        <script>
+        (function() {{
+            const doc = window.parent.document;
+            const nonce = "{nonce}";
+            const idleSeconds = {int(idle_seconds)};
+            const targetBtnText = {safe_btn_label};
+
+            const status = document.getElementById("mi-timer-status");
+            const count = document.getElementById("mi-timer-count");
+            const icon = document.getElementById("mi-timer-icon");
+
+            let timer = null;
+            let countdown = null;
+            let poll = null;
+            let lastInputTime = 0;
+            let lastValue = "";
+            let submitted = false;
+
+            function findAnswerTextarea() {{
+                return Array.from(doc.querySelectorAll("textarea")).find((el) => {{
+                    const rect = el.getBoundingClientRect();
+                    const placeholder = (el.placeholder || "").toLowerCase();
+                    return rect.width > 0 && rect.height > 0 && placeholder.includes("wispr flow");
+                }});
+            }}
+
+            function findSubmitButton() {{
+                return Array.from(doc.querySelectorAll("button")).find((btn) => {{
+                    const rect = btn.getBoundingClientRect();
+                    const text = (btn.innerText || btn.textContent || "").trim().toLowerCase();
+                    return rect.width > 0 && rect.height > 0 && !btn.disabled && text.includes(targetBtnText);
+                }});
+            }}
+
+            function resetTimers() {{
+                clearTimeout(timer);
+                clearInterval(countdown);
+                timer = null;
+                countdown = null;
+            }}
+
+            function submitAnswer() {{
+                if (submitted) return;
+                const textarea = findAnswerTextarea();
+                if (!textarea || !textarea.value.trim()) {{
+                    status.textContent = "Cursor active — dictate with Wispr Flow (auto-submits after " + idleSeconds + "s pause)";
+                    icon.textContent = "🎙️";
+                    count.style.display = "none";
+                    return;
+                }}
+
+                submitted = true;
+                resetTimers();
+                clearInterval(poll);
+
+                status.textContent = "Submitting your answer...";
+                icon.textContent = "🚀";
+                count.style.display = "none";
+
+                textarea.dispatchEvent(new Event("change", {{ bubbles: true }}));
+                textarea.blur();
+
+                setTimeout(() => {{
+                    const btn = findSubmitButton();
+                    if (btn) {{
+                        btn.click();
+                    }}
+                }}, 80);
+            }}
+
+            function updateCountdown() {{
+                if (!lastInputTime || submitted) return;
+                const elapsed = (Date.now() - lastInputTime) / 1000;
+                const remaining = Math.max(0, idleSeconds - elapsed);
+                count.textContent = Math.ceil(remaining) + "s";
+                if (remaining <= 0) {{
+                    submitAnswer();
+                }}
+            }}
+
+            function onTextChanged(textarea) {{
+                if (!textarea || submitted) return;
+                const current = textarea.value;
+                lastValue = current;
+
+                if (!current.trim()) {{
+                    resetTimers();
+                    lastInputTime = 0;
+                    status.textContent = "Cursor active — dictate with Wispr Flow (auto-submits after " + idleSeconds + "s pause)";
+                    icon.textContent = "🎙️";
+                    count.style.display = "none";
+                    return;
+                }}
+
+                lastInputTime = Date.now();
+                resetTimers();
+
+                status.textContent = "Dictation detected — auto-submitting in:";
+                icon.textContent = "⏳";
+                count.style.display = "inline-block";
+                count.textContent = idleSeconds + "s";
+
+                countdown = setInterval(updateCountdown, 200);
+                timer = setTimeout(submitAnswer, idleSeconds * 1000);
+            }}
+
+            function handleInput(event) {{
+                const textarea = findAnswerTextarea();
+                if (!textarea || event.target !== textarea) return;
+                onTextChanged(textarea);
+            }}
+
+            if (doc.__miAutoSubmitHandler) {{
+                doc.removeEventListener("input", doc.__miAutoSubmitHandler, true);
+            }}
+            doc.__miAutoSubmitHandler = handleInput;
+            doc.addEventListener("input", handleInput, true);
+
+            const initialBox = findAnswerTextarea();
+            if (initialBox) {{
+                lastValue = initialBox.value;
+                if (lastValue.trim()) {{
+                    onTextChanged(initialBox);
+                }}
+            }}
+
+            poll = setInterval(() => {{
+                if (submitted) {{
+                    clearInterval(poll);
+                    return;
+                }}
+                const textarea = findAnswerTextarea();
+                if (textarea && textarea.value !== lastValue) {{
+                    onTextChanged(textarea);
+                }}
+            }}, 250);
+        }})();
+        </script>
+        """,
+        height=44,
+        scrolling=False,
+    )
+
+
 def apply_interview_layout():
     active_feature = st.session_state.get("active_feature", "Home")
     phase = st.session_state.get("interview_phase", "setup")
@@ -371,13 +601,13 @@ st.markdown(
         color: #0F172A !important;
         border: 1.5px solid #2563EB !important;
         border-radius: 11px !important;
-        font-size: 0.92rem !important;
-        line-height: 1.45 !important;
+        font-size: 0.95rem !important;
+        line-height: 1.5 !important;
     }
 
     .stTextArea textarea:focus, .stTextInput input:focus {
-        border-color: #0D9488 !important;
-        box-shadow: 0 0 0 2px rgba(13,148,136,0.12) !important;
+        border-color: #059669 !important;
+        box-shadow: 0 0 0 3px rgba(5,150,105,0.16) !important;
     }
 
     [data-testid="stWidgetLabel"] p,
@@ -612,6 +842,7 @@ VOICE_SETUP_STEPS = (
     "skills",
     "language",
 )
+
 
 def _role_skill_prompt(role: str) -> str:
     known_question = build_known_role_skill_question(role)
@@ -1117,6 +1348,7 @@ def render_sidebar_navigation():
         )
         st.caption("Uses your selected Edge voice; local/browser fallbacks use their available voice.")
 
+
 def _graph_input(action, question_num=None, user_answer=""):
     return {
         "session_id": st.session_state.session_id,
@@ -1388,16 +1620,27 @@ def process_answer(spoken_answer: str, force_eval: bool = False):
 
             st.session_state.active_audio = None
             st.session_state.audio_playing = False
+            st.session_state.pending_answer_event_logged = False
 
-            # Automatically generate and display the report after the final
-            # main question (including any follow-up turns) is evaluated.
             if st.session_state.main_questions_asked >= st.session_state.max_questions:
-                st.session_state.pending_answer_event_logged = False
                 generate_final_report()
                 return
 
-            _set_phase("feedback")
-        st.session_state.pending_answer_event_logged = False
+            next_question_num = st.session_state.main_questions_asked + 1
+            try:
+                ask_new_question(next_question_num)
+            except Exception as exc:
+                st.session_state.last_error = (
+                    "Your answer was evaluated, but the next question "
+                    f"could not be generated: {exc}"
+                )
+                _record_event(
+                    "system_error",
+                    "system",
+                    st.session_state.last_error,
+                )
+                generate_final_report()
+            return
 
     except Exception as exc:
         st.session_state.last_error = f"We couldn't process that answer: {exc}"
@@ -1579,9 +1822,8 @@ def _render_voice_setup() -> None:
     )
     st.markdown(f"### 🎙️ {step_label}")
     st.caption(
-        "The interviewer will speak each prompt. Dictate your response with "
-        "Wispr Flow; it submits after five seconds of quiet. You can also type "
-        "and use the Submit now button."
+        "The cursor is placed in the box automatically. Activate Wispr Flow, "
+        "dictate your answer, and it submits after 5 seconds without new text."
     )
     st.info(st.session_state.voice_setup_prompt)
 
@@ -1622,20 +1864,34 @@ def _render_voice_setup() -> None:
             st.rerun()
 
     elif st.session_state.voice_setup_phase == "listening":
-        result = voice_answer_component(
-            mode="candidate",
-            idle_seconds=5,
-            placeholder="Dictate your response with Wispr Flow, or type it here...",
-            key=f"voice_setup_{st.session_state.turn_nonce}",
-            default=None,
-            height=180,
+        setup_input_key = f"voice_setup_answer_{st.session_state.turn_nonce}"
+        typed_setup_answer = st.text_area(
+            "Your answer · Wispr Flow dictation",
+            placeholder="Speak your response using Wispr Flow...",
+            height=130,
+            key=setup_input_key,
         )
-        if isinstance(result, dict) and result.get("event") == "answer_submitted":
-            _handle_voice_setup_answer(
-                str(result.get("text", "")).strip(),
-                str(result.get("token", "")),
-            )
-            st.rerun()
+
+        _focus_interview_textarea(st.session_state.turn_nonce)
+        _interview_auto_submit_timer(
+            st.session_state.turn_nonce,
+            idle_seconds=5,
+            button_label="Submit answer",
+        )
+
+        if st.button(
+            "Submit answer ➤",
+            type="primary",
+            use_container_width=True,
+            key=f"voice_setup_submit_{st.session_state.turn_nonce}",
+        ):
+            clean_answer = (typed_setup_answer or "").strip()
+            if clean_answer:
+                token = f"setup-{st.session_state.turn_nonce}-{uuid.uuid4().hex[:8]}"
+                _handle_voice_setup_answer(clean_answer, token)
+                st.rerun()
+            else:
+                st.warning("Please dictate or type an answer before submitting.")
 
     if st.button("Cancel voice setup", key="cancel_voice_setup"):
         st.session_state.voice_setup_active = False
@@ -1881,7 +2137,7 @@ else:
                 )
         elif phase == "candidate":
             st.success(
-                "Your turn — activate Wispr Flow with your usual shortcut and speak your answer."
+                "Your turn — the cursor is placed in the box automatically. Speak your answer with Wispr Flow."
             )
         elif phase == "feedback":
             st.success(
@@ -2009,7 +2265,7 @@ else:
                 candidate_wave = ""
             elif is_candidate_turn:
                 candidate_card_class = "split-card split-card-active-user"
-                candidate_status = "🟢 Your turn — Wispr Flow dictation is ready"
+                candidate_status = "🟢 Your turn — cursor is active for Wispr Flow"
                 candidate_wave = "wave-active-user"
             else:
                 candidate_card_class = "split-card"
@@ -2018,7 +2274,7 @@ else:
 
             st.markdown(
                 f"""
-                <div class="{candidate_card_class}">
+                <div class="{candidate_card_class}" style="min-height:auto; margin-bottom:0.65rem;">
                     <div>
                         <div class="peer-header">
                             <div class="peer-identity">
@@ -2031,8 +2287,8 @@ else:
                             {_wave_html(candidate_wave)}
                         </div>
                         <div style="font-size:0.9rem; font-weight:700; color:#0F172A;">{candidate_status}</div>
-                        <div style="font-size:0.83rem; color:#475569; margin-top:0.6rem;">
-                            {"Review your score, feedback, and stronger sample answer below." if phase == "feedback" else "Activate Wispr Flow using your normal shortcut and speak naturally. After 5 seconds without new dictated text, your answer submits automatically."}
+                        <div style="font-size:0.83rem; color:#475569; margin-top:0.45rem;">
+                            {"Review your score, feedback, and stronger sample answer below." if phase == "feedback" else "The cursor is placed in the box automatically. Activate Wispr Flow and speak naturally — after 5 seconds without new text, your answer submits automatically."}
                         </div>
                     </div>
                 </div>
@@ -2068,27 +2324,34 @@ else:
                             generate_final_report()
                         st.rerun()
             elif is_candidate_turn:
-                component_result = voice_answer_component(
-                    mode="candidate",
-                    idle_seconds=5,
-                    placeholder=(
-                        "Wispr Flow dictation will appear here. "
-                        "You can also type your answer..."
-                    ),
-                    initial_text=st.session_state.pending_answer,
-                    key=f"voice_interaction_{st.session_state.turn_nonce}",
-                    default=None,
-                    height=180,
+                answer_key = f"mi_answer_input_{st.session_state.turn_nonce}"
+                typed_answer = st.text_area(
+                    "Your answer · Wispr Flow dictation",
+                    value=st.session_state.pending_answer,
+                    placeholder="Speak your answer using Wispr Flow...",
+                    height=165,
+                    key=answer_key,
                 )
 
-                if (
-                    isinstance(component_result, dict)
-                    and component_result.get("event") == "answer_submitted"
+                _focus_interview_textarea(st.session_state.turn_nonce)
+                _interview_auto_submit_timer(
+                    st.session_state.turn_nonce,
+                    idle_seconds=5,
+                    button_label="Submit answer",
+                )
+
+                if st.button(
+                    "Submit answer ➤",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"mi_submit_btn_{st.session_state.turn_nonce}",
                 ):
-                    answer = str(component_result.get("text", "")).strip()
+                    answer = (typed_answer or "").strip()
                     if answer:
                         process_answer(answer)
                         st.rerun()
+                    else:
+                        st.warning("Please dictate or type an answer before submitting.")
 
             elif phase != "feedback":
                 st.info(
